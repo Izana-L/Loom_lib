@@ -35,25 +35,36 @@ namespace Loom
     class Thread_Pool
     {
          friend class Thread_Registration;
-         static constexpr unsigned max_workers = 64;
     public:
 
+        // ---- Construction and destruction ----
+        // Builds the participant slots and launches the worker threads last.
+        // The pool is neither copyable nor movable. Destroying it requires an idle pool:
+        // no pending tasks and no external thread still registered.
         explicit Thread_Pool(const Pool_Config& config = {});
         ~Thread_Pool();
         Thread_Pool(const Thread_Pool&) = delete;
         Thread_Pool& operator=(const Thread_Pool&) = delete;
 
+        // ---- Submitting and helping ----
+        // Entry points for threads that own a slot in this pool (workers and registered threads).
+        // Schedule_task pushes to the caller's own deque, or runs the task inline if it is full.
+        // Try_run_one_task lets a waiting thread help with pending work instead of blocking.
         void Schedule_task(Task* task) noexcept;
         bool Try_run_one_task() noexcept;
 
-
-
+        // ---- Queries ----
+        // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
         unsigned Worker_count() const noexcept{return worker_count;}
 
     private:
 
-
+        // ---- Constants and types ----
+        // Fixed limits of the pool and the per-slot state. Each Participant (a worker or an
+        // external slot) owns a work deque and a parker. The participant array never changes
+        // size, so thieves can scan it without locking.
+        static constexpr unsigned max_workers = 64;
         struct Participant
         {
             Task_deque work_deque;
@@ -63,63 +74,68 @@ namespace Loom
             unsigned last_successful_victim;
             explicit Participant(std::int64_t capacity, unsigned index ): work_deque(capacity)
                                                                         , random_state((index + 1u) * 0x9E3779B9u),last_successful_victim{index}
-            {
-
-            }
+            {}
         };
 
-
-        int Participant_index_of_this_thread() const noexcept;
-        inline static constinit thread_local detail::Thread_identity this_thread_identity{};
-
-        const unsigned worker_count;
-        const unsigned participant_count;
-        std::vector<std::unique_ptr<Participant>> participants;
-        alignas(64) std::atomic<std::uint64_t> idle_worker_mask{0};
-        alignas(64) std::atomic<std::int32_t> searching_worker_count{0};
-        std::atomic<bool> shutdown_requested{false};
-        std::vector<std::thread> worker_threads;
-
-        void Worker_loop(unsigned worker_index) noexcept;
-        static void Run_and_complete(Task* task) noexcept;
-        Task* Find_task_by_stealing(unsigned thief_index) noexcept;
-        bool Wake_one_idle_worker() noexcept;
-        void Start_searching() noexcept;
-        void Stop_searching() noexcept;
-        [[nodiscard]] Task* Announce_idle_and_park(unsigned worker_index) noexcept;
+        // ---- Startup and shutdown ----
+        // Helpers for the constructor and the destructor: resolving the worker count,
+        // stopping and joining the workers, and the debug checks of the destruction preconditions.
+        static unsigned int Resolve_worker_count(unsigned requested_worker_count)noexcept;
         void Stop_and_join_workers() noexcept;
-        Task* Spin_for_task(unsigned worker_index) noexcept;
-        [[nodiscard]] Task* Search_for_task(unsigned worker_index) noexcept;
-        Task* Steal_from(unsigned victim_index) noexcept;
+        bool No_external_thread_registered() const noexcept;
+        bool All_deques_empty() const noexcept;
 
+        // ---- Thread identity and registration ----
+        // Which slot of this pool the calling thread owns. Every lookup goes through
+        // Participant_index_of_this_thread. Registering and unregistering an external thread
+        // is done only through Thread_Registration.
+        int Participant_index_of_this_thread() const noexcept;
         [[nodiscard]] int Register_current_thread() noexcept;
         void Unregister_current_thread() noexcept;
 
-        static unsigned int Resolve_worker_count(unsigned requested_worker_count)noexcept
-        {
-                const unsigned hardware = std::thread::hardware_concurrency();
-                const unsigned by_default = hardware > 1 ? hardware - 1 : 1; // -3
-                if (requested_worker_count == 0)
-                    return std::min(max_workers, by_default);
-                assert(requested_worker_count <= max_workers);
-                return requested_worker_count;
-        }
-        bool No_external_thread_registered() const noexcept
-        {
-            for (unsigned index = worker_count; index < participant_count; ++index)
-            {
-                if(participants[index]->is_registered.load(std::memory_order_acquire))return false;
-            }
-            return true;
-        }
-        bool All_deques_empty() const noexcept
-        {
-            for (unsigned index = 0; index < participant_count; ++index)
-            {
-                if(!participants[index]->work_deque.Empty())return false;
-            }
-            return true;
-        }
+        // ---- Worker loop ----
+        // What each worker thread runs: drain its own deque, search for work (spin first, then
+        // announce itself idle and park), and execute what it finds. This is where the protocol
+        // that keeps searching_worker_count and idle_worker_mask consistent lives.
+        void Worker_loop(unsigned worker_index) noexcept;
+        [[nodiscard]] Task* Search_for_task(unsigned worker_index) noexcept;
+        [[nodiscard]] Task* Spin_for_task(unsigned worker_index) noexcept;
+        [[nodiscard]] Task* Announce_idle_and_park(unsigned worker_index) noexcept;
+
+        // ---- Work stealing ----
+        // Taking one task from another slot's deque. The last successful victim is tried first,
+        // then a ring traversal from a random start that visits every slot except the caller's.
+        // Lost_race is retried on the same victim and never treated as empty.
+        Task* Find_task_by_stealing(unsigned thief_index) noexcept;
+        Task* Steal_from(unsigned victim_index) noexcept;
+
+        // ---- Searching count and wake-ups ----
+        // searching_worker_count tracks the workers looking for work without having any.
+        // A worker is woken only when nobody is searching: the waker claims its idle bit,
+        // counts it as searching, and only then unparks it.
+        void Start_searching() noexcept;
+        void Stop_searching() noexcept;
+        bool Wake_one_idle_worker() noexcept;
+
+        // ---- Task execution ----
+        // The only place that runs a task: read pending, Run(), then decrement pending.
+        // After the decrement the Task and its Group may already be destroyed,
+        // so nothing may touch them.
+        static void Run_and_complete(Task* task) noexcept;
+
+        // ---- Data ----
+        // Declaration order matters: members are initialized in this order (participant_count
+        // depends on worker_count), worker_threads goes last, and the atomics that are written
+        // often sit on their own cache lines.
+        inline static constinit thread_local detail::Thread_identity this_thread_identity{};
+        const unsigned worker_count;
+        const unsigned participant_count;
+        std::vector<std::unique_ptr<Participant>> participants;
+        std::atomic<bool> shutdown_requested{false};
+        alignas(64) std::atomic<std::uint64_t> idle_worker_mask{0};
+        alignas(64) std::atomic<std::int32_t> searching_worker_count{0};
+        std::vector<std::thread> worker_threads;
+
 
     };
 }

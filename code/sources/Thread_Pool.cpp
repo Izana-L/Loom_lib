@@ -16,7 +16,9 @@
 #elif defined(__aarch64__)
 	#define LOOM_CPU_ARM64 1
 #endif
-
+// ---- File-local helpers ----
+// CPU pause instruction for each platform, the xorshift32 generator used to pick
+// the first victim, and the spin back-off schedule (growing pauses first, then yields).
 namespace
 {
 
@@ -44,7 +46,6 @@ namespace
     static_assert(spin_pause_rounds < 32, "1u << round would overflow");
     static_assert(spin_total_rounds > 0, "Spin_for_task needs at least one round");
 
-
     void Back_off(unsigned round) noexcept
     {
         if (round < spin_pause_rounds)
@@ -59,8 +60,10 @@ namespace
     }
 
 }
+
 namespace Loom
 {
+    // ---- Construction and destruction ----
     Thread_Pool::Thread_Pool(const Pool_Config& config):worker_count(Resolve_worker_count(config.requested_worker_count))
                                                                      ,participant_count(worker_count + config.max_external_threads)
     {
@@ -91,26 +94,26 @@ namespace Loom
         assert(All_deques_empty()
                && "Thread_Pool destroyed with pending tasks: every Group must finish waiting before the pool is destroyed");
         Stop_and_join_workers();
+    }
+
+    // ---- Submitting and helping ----
+    void Thread_Pool::Schedule_task(Task *task) noexcept
+    {
 
     }
-    void Thread_Pool::Worker_loop(unsigned worker_index) noexcept
+    bool Thread_Pool::Try_run_one_task() noexcept
     {
-        this_thread_identity = detail::Thread_identity{this, static_cast<std::int32_t>(worker_index)};
-        Participant& self = *participants[worker_index];
-        while(true)
-        {
-            while (std::optional<Task*> own_task = self.work_deque.Pop())
-            {
-                 Run_and_complete(*own_task);
-            }
 
-            if(shutdown_requested.load()) return;
-
-            Task* task = Search_for_task(worker_index);
-            if(!task) return;
-            Stop_searching();
-            Run_and_complete(task);
-        }
+    }
+    // ---- Startup and shutdown ----
+    unsigned Thread_Pool::Resolve_worker_count(unsigned requested_worker_count)noexcept
+    {
+            const unsigned hardware = std::thread::hardware_concurrency();
+            const unsigned by_default = hardware > 1 ? hardware - 1 : 1; // -3
+            if (requested_worker_count == 0)
+                return std::min(max_workers, by_default);
+            assert(requested_worker_count <= max_workers);
+            return requested_worker_count;
     }
     void Thread_Pool::Stop_and_join_workers() noexcept
     {
@@ -120,6 +123,28 @@ namespace Loom
         for (std::thread& thread : worker_threads)
             thread.join();
     }
+    bool Thread_Pool::No_external_thread_registered() const noexcept
+    {
+        for (unsigned index = worker_count; index < participant_count; ++index)
+        {
+            if(participants[index]->is_registered.load(std::memory_order_acquire))return false;
+        }
+        return true;
+    }
+    bool Thread_Pool::All_deques_empty() const noexcept
+    {
+        for (unsigned index = 0; index < participant_count; ++index)
+        {
+            if(!participants[index]->work_deque.Empty())return false;
+        }
+        return true;
+    }
+    // ---- Thread identity and registration ----
+    int Thread_Pool::Participant_index_of_this_thread() const noexcept
+    {
+        return this_thread_identity.joined_pool == this ? this_thread_identity.participant_index : detail::no_participant;
+    }
+
     int Thread_Pool::Register_current_thread() noexcept
     {
         assert(this_thread_identity.joined_pool == nullptr
@@ -141,6 +166,7 @@ namespace Loom
         }
         return detail::no_participant;
     }
+
     void Thread_Pool::Unregister_current_thread() noexcept
     {
         assert(Participant_index_of_this_thread() >= static_cast<int>(worker_count)
@@ -150,32 +176,79 @@ namespace Loom
                && "Releasing an external slot with pending tasks: wait for every Group that submitted from this thread before destroying its Thread_Registration");
         this_thread_identity = detail::Thread_identity{};
         participants[released_index]->is_registered.store(false, std::memory_order_release);
+    }
+    // ---- Worker loop ----
+    void Thread_Pool::Worker_loop(unsigned worker_index) noexcept
+    {
+        this_thread_identity = detail::Thread_identity{this, static_cast<std::int32_t>(worker_index)};
+        Participant& self = *participants[worker_index];
+        while(true)
+        {
+            while (std::optional<Task*> own_task = self.work_deque.Pop())
+            {
+                 Run_and_complete(*own_task);
+            }
 
+            if(shutdown_requested.load()) return;
+
+            Task* task = Search_for_task(worker_index);
+            if(!task) return;
+            Stop_searching();
+            Run_and_complete(task);
+        }
     }
-    int Thread_Pool::Participant_index_of_this_thread() const noexcept
+    Task* Thread_Pool::Search_for_task(unsigned worker_index) noexcept
     {
-        return this_thread_identity.joined_pool == this ? this_thread_identity.participant_index : detail::no_participant;
+        Start_searching();
+        Task* task = nullptr;
+        while(true)
+        {
+           if ((task = Spin_for_task(worker_index))) return task;
+           if(shutdown_requested.load()) return nullptr;
+           if((task = Announce_idle_and_park(worker_index))) return task;
+        }
     }
-    void Thread_Pool::Run_and_complete(Task* task) noexcept
+    Task* Thread_Pool::Spin_for_task(unsigned int worker_index) noexcept
     {
-            assert(task != nullptr && "Run_and_complete called with a null Task");
-            std::atomic<int>* group_pending = task->pending;
-            assert(group_pending != nullptr && "Task has no pending counter");
-            task->Run();
-            group_pending->fetch_sub(1,std::memory_order_release);
+        for (unsigned round = 0; round < spin_total_rounds; ++round)
+            {
+                if (shutdown_requested.load()) return nullptr;
+                if (Task* task = Find_task_by_stealing(worker_index)) return task;
+                if (round + 1 == spin_total_rounds) break;
+                Back_off(round);
+            }
+            return nullptr;
     }
-    Task* Thread_Pool::Steal_from(unsigned victim_index) noexcept
-	{
-	    assert(victim_index < participant_count);
-	    Task_deque::Steal_result result{Steal_status::Empty};
-		do
-		{   result = participants[victim_index]->work_deque.Steal();
-            if (result.status == Steal_status::Lost_race) Cpu_pause();
-		}
-		while (result.status == Steal_status::Lost_race);
-		if (result.status == Steal_status::Empty) return nullptr;
-		return result.value;
-	}
+    Task* Thread_Pool::Announce_idle_and_park(unsigned int worker_index) noexcept
+    {
+        assert(worker_index< worker_count && "Announce_idle_and_park called with a non-worker index: only workers park, external slots never do");
+        Parker& own_parker = participants[worker_index]->parker;
+        const std::uint64_t own_idle_bit = std::uint64_t{1} << worker_index;
+        [[maybe_unused]] const std::uint64_t mask_before_announce = idle_worker_mask.fetch_or(own_idle_bit);
+        assert((mask_before_announce & own_idle_bit) == 0 && "Worker's idle bit was already set: a previous park cycle did not clear it");
+        [[maybe_unused]] const std::int32_t searching_before_announce = searching_worker_count.fetch_sub(1);
+        assert(searching_before_announce>= 1 && "Worker announced idle without being counted as searching: Worker_loop called Announce_idle_and_park twice, or again after a shutdown return");
+        Task* stolen_task = Find_task_by_stealing(worker_index);
+        if (stolen_task == nullptr)
+        {
+            own_parker.Park();
+            assert((shutdown_requested.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
+                   && "Worker returned from Park with its idle bit still set: Park consumed a stale notice instead of a claim");
+            return nullptr;
+
+        }
+        const std::uint64_t mask_before_cancel = idle_worker_mask.fetch_and(~own_idle_bit);
+        if (mask_before_cancel & own_idle_bit)
+        {
+              Start_searching();
+        }
+        else
+        {
+            own_parker.Park();
+        }
+        return stolen_task;
+    }
+    // ---- Work stealing ----
     Task* Thread_Pool::Find_task_by_stealing(unsigned thief_index) noexcept
     {
         Participant& thief = *participants[thief_index];
@@ -200,6 +273,19 @@ namespace Loom
         }
         return nullptr;
     }
+    Task* Thread_Pool::Steal_from(unsigned victim_index) noexcept
+	{
+	    assert(victim_index < participant_count);
+	    Task_deque::Steal_result result{Steal_status::Empty};
+		do
+		{   result = participants[victim_index]->work_deque.Steal();
+            if (result.status == Steal_status::Lost_race) Cpu_pause();
+		}
+		while (result.status == Steal_status::Lost_race);
+		if (result.status == Steal_status::Empty) return nullptr;
+		return result.value;
+	}
+	// ---- Searching count and wake-ups ----
     bool Thread_Pool::Wake_one_idle_worker() noexcept
     {
         std::uint64_t worker_mask = idle_worker_mask.load();
@@ -232,57 +318,14 @@ namespace Loom
            Wake_one_idle_worker();
        }
     }
-
-    Task* Thread_Pool::Spin_for_task(unsigned int worker_index) noexcept
+    // ---- Task execution ----
+    void Thread_Pool::Run_and_complete(Task* task) noexcept
     {
-        for (unsigned round = 0; round < spin_total_rounds; ++round)
-            {
-                if (shutdown_requested.load()) return nullptr;
-                if (Task* task = Find_task_by_stealing(worker_index)) return task;
-                if (round + 1 == spin_total_rounds) break;
-                Back_off(round);
-            }
-            return nullptr;
-    }
-    Task* Thread_Pool::Search_for_task(unsigned worker_index) noexcept
-    {
-        Start_searching();
-        Task* task = nullptr;
-        while(true)
-        {
-           if ((task = Spin_for_task(worker_index))) return task;
-           if(shutdown_requested.load()) return nullptr;
-           if((task = Announce_idle_and_park(worker_index))) return task;
-        }
-    }
-    Task* Thread_Pool::Announce_idle_and_park(unsigned int worker_index) noexcept
-    {
-        assert(worker_index< worker_count && "Announce_idle_and_park called with a non-worker index: only workers park, external slots never do");
-        Parker& own_parker = participants[worker_index]->parker;
-        const std::uint64_t own_idle_bit = std::uint64_t{1} << worker_index;
-        [[maybe_unused]] const std::uint64_t mask_before_announce = idle_worker_mask.fetch_or(own_idle_bit);
-        assert((mask_before_announce & own_idle_bit) == 0 && "Worker's idle bit was already set: a previous park cycle did not clear it");
-        [[maybe_unused]] const std::int32_t searching_before_announce = searching_worker_count.fetch_sub(1);
-        assert(searching_before_announce>= 1 && "Worker announced idle without being counted as searching: Worker_loop called Announce_idle_and_park twice, or again after a shutdown return");
-        Task* stolen_task = Find_task_by_stealing(worker_index);
-        if (stolen_task == nullptr)
-        {
-            own_parker.Park();
-            assert((shutdown_requested.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
-                   && "Worker returned from Park with its idle bit still set: Park consumed a stale notice instead of a claim");
-            return nullptr;
-
-        }
-        const std::uint64_t mask_before_cancel = idle_worker_mask.fetch_and(~own_idle_bit);
-        if (mask_before_cancel & own_idle_bit)
-        {
-              Start_searching();
-        }
-        else
-        {
-            own_parker.Park();
-        }
-        return stolen_task;
+            assert(task != nullptr && "Run_and_complete called with a null Task");
+            std::atomic<int>* group_pending = task->Pending();
+            assert(group_pending != nullptr && "Task has no pending counter");
+            task->Run();
+            group_pending->fetch_sub(1,std::memory_order_release);
     }
 
 }
