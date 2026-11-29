@@ -1,4 +1,5 @@
 #include "Loom/Chase_Lev_Deque.hpp"
+#include "Loom/Parker.hpp"
 #include "Loom/Task.hpp"
 #include <Loom/Thread_Pool.hpp>
 #include <atomic>
@@ -64,12 +65,12 @@ namespace Loom
                                                                      ,participant_count(worker_count + config.max_external_threads)
     {
         participants.reserve(participant_count);
-        for (int index = 0; index < participant_count; ++index)
+        for (unsigned index = 0; index < participant_count; ++index)
             participants.push_back(std::make_unique<Participant>(config.min_deque_capacity, index));
         worker_threads.reserve(worker_count);
         try
         {
-            for (int index = 0; index < worker_count; ++index)
+            for (unsigned index = 0; index < worker_count; ++index)
                 worker_threads.emplace_back([this, index] { Worker_loop(index); });
         }
         catch (...)
@@ -94,7 +95,22 @@ namespace Loom
     }
     void Thread_Pool::Worker_loop(unsigned worker_index) noexcept
     {
+        this_thread_identity = detail::Thread_identity{this, static_cast<std::int32_t>(worker_index)};
+        Participant& self = *participants[worker_index];
+        while(true)
+        {
+            while (std::optional<Task*> own_task = self.work_deque.Pop())
+            {
+                 Run_and_complete(*own_task);
+            }
 
+            if(shutdown_requested.load()) return;
+
+            Task* task = Search_for_task(worker_index);
+            if(!task) return;
+            Stop_searching();
+            Run_and_complete(task);
+        }
     }
     void Thread_Pool::Stop_and_join_workers() noexcept
     {
@@ -108,10 +124,10 @@ namespace Loom
     {
         assert(this_thread_identity.joined_pool == nullptr
                && "Thread already belongs to a Thread_Pool: it is a worker, or it is already registered in this or another pool");
-        bool expected = false;
+
         for (unsigned index = worker_count; index < participant_count; ++index)
         {
-
+            bool expected = false;
             if(participants[index]->is_registered.compare_exchange_strong(expected, true,
                                                                            std::memory_order_acquire,
                                                                            std::memory_order_relaxed))
@@ -228,4 +244,45 @@ namespace Loom
             }
             return nullptr;
     }
+    Task* Thread_Pool::Search_for_task(unsigned worker_index) noexcept
+    {
+        Start_searching();
+        Task* task = nullptr;
+        while(true)
+        {
+           if ((task = Spin_for_task(worker_index))) return task;
+           if(shutdown_requested.load()) return nullptr;
+           if((task = Announce_idle_and_park(worker_index))) return task;
+        }
+    }
+    Task* Thread_Pool::Announce_idle_and_park(unsigned int worker_index) noexcept
+    {
+        assert(worker_index< worker_count && "Announce_idle_and_park called with a non-worker index: only workers park, external slots never do");
+        Parker& own_parker = participants[worker_index]->parker;
+        const std::uint64_t own_idle_bit = std::uint64_t{1} << worker_index;
+        [[maybe_unused]] const std::uint64_t mask_before_announce = idle_worker_mask.fetch_or(own_idle_bit);
+        assert((mask_before_announce & own_idle_bit) == 0 && "Worker's idle bit was already set: a previous park cycle did not clear it");
+        [[maybe_unused]] const std::int32_t searching_before_announce = searching_worker_count.fetch_sub(1);
+        assert(searching_before_announce>= 1 && "Worker announced idle without being counted as searching: Worker_loop called Announce_idle_and_park twice, or again after a shutdown return");
+        Task* stolen_task = Find_task_by_stealing(worker_index);
+        if (stolen_task == nullptr)
+        {
+            own_parker.Park();
+            assert((shutdown_requested.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
+                   && "Worker returned from Park with its idle bit still set: Park consumed a stale notice instead of a claim");
+            return nullptr;
+
+        }
+        const std::uint64_t mask_before_cancel = idle_worker_mask.fetch_and(~own_idle_bit);
+        if (mask_before_cancel & own_idle_bit)
+        {
+              Start_searching();
+        }
+        else
+        {
+            own_parker.Park();
+        }
+        return stolen_task;
+    }
+
 }
