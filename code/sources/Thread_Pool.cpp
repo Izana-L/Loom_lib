@@ -2,38 +2,20 @@
 #include "Loom/Parker.hpp"
 #include "Loom/Task.hpp"
 #include <Loom/Thread_Pool.hpp>
+#include <Loom/detail/Spin_wait.hpp>
 #include <atomic>
 #include <cassert>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-	#define LOOM_CPU_X86 1
-	#include <immintrin.h>       // _mm_pause
-#elif defined(_M_ARM64)
-	#define LOOM_CPU_MSVC_ARM64 1
-	#include <intrin.h>          // __isb
-#elif defined(__aarch64__)
-	#define LOOM_CPU_ARM64 1
-#endif
+
 // ---- File-local helpers ----
-// CPU pause instruction for each platform, the xorshift32 generator used to pick
-// the first victim, and the spin back-off schedule (growing pauses first, then yields).
+// the xorshift32 generator used to pick
+// the first victim
 namespace
 {
 
-	void Cpu_pause() noexcept
-	{
-#if defined(LOOM_CPU_X86)
-		_mm_pause();
-#elif defined(LOOM_CPU_MSVC_ARM64)
-		__isb(_ARM64_BARRIER_SY);
-#elif defined(LOOM_CPU_ARM64)
-		__asm__ __volatile__("isb" ::: "memory");
-#endif
-
-	}
 	std::uint32_t Next_random(std::uint32_t&_random_state) noexcept
 	{
         _random_state ^= _random_state << 13;
@@ -41,24 +23,6 @@ namespace
         _random_state ^= _random_state << 5;
         return _random_state;
 	}
-    constexpr unsigned spin_pause_rounds = 6;
-    constexpr unsigned spin_yield_rounds = 3;
-    constexpr unsigned spin_total_rounds = spin_pause_rounds + spin_yield_rounds;
-    static_assert(spin_pause_rounds < 32, "1u << round would overflow");
-    static_assert(spin_total_rounds > 0, "Spin_for_task needs at least one round");
-
-    void Back_off(unsigned round) noexcept
-    {
-        if (round < spin_pause_rounds)
-        {
-            const unsigned pause_count = 1u << round;
-            for (unsigned i = 0; i < pause_count; ++i) Cpu_pause();
-        }
-        else
-        {
-            std::this_thread::yield();
-        }
-    }
 
 }
 
@@ -230,12 +194,12 @@ namespace Loom
     }
     Task* Thread_Pool::Spin_for_task(unsigned int worker_index) noexcept
     {
-        for (unsigned round = 0; round < spin_total_rounds; ++round)
+        for (unsigned round = 0; round < detail::spin_total_rounds; ++round)
             {
                 if (shutdown_requested.load()) return nullptr;
                 if (Task* task = Find_task_by_stealing(worker_index)) return task;
-                if (round + 1 == spin_total_rounds) break;
-                Back_off(round);
+                if (round + 1 == detail::spin_total_rounds) break;
+                detail::Back_off(round);
             }
             return nullptr;
     }
@@ -299,7 +263,7 @@ namespace Loom
 	    Task_deque::Steal_result result{Steal_status::Empty};
 		do
 		{   result = participants[victim_index]->work_deque.Steal();
-            if (result.status == Steal_status::Lost_race) Cpu_pause();
+            if (result.status == Steal_status::Lost_race) detail::Cpu_pause();
 		}
 		while (result.status == Steal_status::Lost_race);
 		if (result.status == Steal_status::Empty) return nullptr;

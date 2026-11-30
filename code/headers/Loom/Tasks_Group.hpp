@@ -1,21 +1,23 @@
+#pragma once
+
 #include <Loom/Thread_Pool.hpp>
-class Group
+class Tasks_Group
 {
 public:
 
-	explicit Group(Loom::Thread_Pool& owner) : pool(owner)
+	explicit Tasks_Group(Loom::Thread_Pool& owner) : pool(owner)
 	{
 	}
 
 	// G6: un grupo no desaparece con tareas en vuelo.
-	~Group()
+	~Tasks_Group()
 	{
 		Wait();
 	}
 
 	// G1: las tareas en vuelo guardan la dirección del contador.
-	Group(const Group&) = delete;
-	Group& operator=(const Group&) = delete;
+	Tasks_Group(const Tasks_Group&) = delete;
+	Tasks_Group& operator=(const Tasks_Group&) = delete;
 
 	/*void Submit(std::function<void()> function)
 	{

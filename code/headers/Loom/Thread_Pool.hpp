@@ -21,6 +21,7 @@ namespace Loom
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
     };
+
     namespace detail
     {
         inline constexpr int no_participant = -1;
@@ -35,6 +36,7 @@ namespace Loom
     class Thread_Pool
     {
          friend class Thread_Registration;
+
     public:
 
         // ---- Construction and destruction ----
@@ -79,7 +81,12 @@ namespace Loom
                                                                         , random_state((index + 1u) * 0x9E3779B9u),last_successful_victim{index}
             {}
         };
-
+        enum Pool_state : std::uint32_t
+        {
+            Running,
+            Stopping,
+            Stopped
+        };
         // ---- Startup and shutdown ----
         // Helpers for the constructor and the destructor: resolving the worker count,
         // stopping and joining the workers, and the debug checks of the destruction preconditions.
