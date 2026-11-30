@@ -56,7 +56,10 @@ namespace Loom
         // ---- Queries ----
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
+        int32_t Thread_index() noexcept{ return Participant_index_of_this_thread();}
         unsigned Worker_count() const noexcept{return worker_count;}
+        unsigned Thread_count() const noexcept{return participant_count;}
+
 
     private:
 

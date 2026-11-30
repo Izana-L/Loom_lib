@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cassert>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -99,11 +100,30 @@ namespace Loom
     // ---- Submitting and helping ----
     void Thread_Pool::Schedule_task(Task *task) noexcept
     {
-
+        const int index = Participant_index_of_this_thread();
+        assert(index != detail::no_participant &&
+                "Schedule_task called from a thread without a slot in this pool: create a Thread_Registration first");
+        assert(task->Pending()->load(std::memory_order_relaxed) > 0);
+        if (!participants[static_cast<size_t>(index)]->work_deque.Push(task))
+        {
+            Run_and_complete(task);
+            return;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (searching_worker_count.load() == 0)
+            Wake_one_idle_worker();
     }
     bool Thread_Pool::Try_run_one_task() noexcept
     {
-
+        const int index = Participant_index_of_this_thread();
+        assert(index != detail::no_participant &&
+                "Try_run_one_task called from a thread without a slot in this pool: create a Thread_Registration first");
+        Participant& self = *participants[static_cast<size_t>(index)];
+        Task* task = self.work_deque.Pop().value_or(nullptr);
+        if (!task) task = Find_task_by_stealing(static_cast<unsigned>(index));
+        if (!task) return false;
+        Run_and_complete(task);
+        return true;
     }
     // ---- Startup and shutdown ----
     unsigned Thread_Pool::Resolve_worker_count(unsigned requested_worker_count)noexcept
