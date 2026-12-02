@@ -29,7 +29,7 @@ namespace Loom
         struct Thread_identity
         {
             Thread_Pool* joined_pool = nullptr;
-            int32_t participant_index = no_participant;
+            std::int32_t participant_index = no_participant;
         };
     }
 

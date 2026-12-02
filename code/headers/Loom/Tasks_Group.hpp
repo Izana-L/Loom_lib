@@ -1,37 +1,114 @@
 #pragma once
 
+#include "Loom/detail/Spin_wait.hpp"
 #include <Loom/Thread_Pool.hpp>
-class Tasks_Group
+#include <Loom/Task.hpp>
+#include <cassert>
+#include<atomic>
+#include<cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+#include <new>
+#include <utility>
+
+namespace Loom
 {
+
+    class Tasks_Group
+    {
 public:
 
-	explicit Tasks_Group(Loom::Thread_Pool& owner) : pool(owner)
-	{
-	}
+    [[nodiscard]] Tasks_Group() noexcept : Tasks_Group(Pool_of_this_thread_or_terminate()){}
+    [[nodiscard]] explicit Tasks_Group(Thread_Pool& _pool) noexcept : owner_pool(_pool),owner_index(owner_pool.Thread_index())
+    {
+        assert(owner_index != detail::no_participant && "Tasks_Group created on a thread with no slot in this pool: create a Thread_Registration first");
+    }
 
-	// G6: un grupo no desaparece con tareas en vuelo.
 	~Tasks_Group()
 	{
 		Wait();
 	}
 
-	// G1: las tareas en vuelo guardan la dirección del contador.
 	Tasks_Group(const Tasks_Group&) = delete;
 	Tasks_Group& operator=(const Tasks_Group&) = delete;
-
-	/*void Submit(std::function<void()> function)
+	template <typename F> void Submit(F&& function) noexcept
 	{
-		pending.fetch_add(1);                              // primero sube el contador
-		pool.Push(Task{std::move(function), &pending});    // después la tarea se hace visible
-		}*/
-
-	void Wait()
+	    assert(owner_pool.Thread_index() == owner_index && "Tasks_Group used from a thread that is not its owner" );
+		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), pending) ;
+		++task_count;
+		pending.fetch_add(1,std::memory_order_relaxed);
+		owner_pool.Schedule_task(task);
+	}
+	void Wait() noexcept
 	{
-		pool.Help_until_zero(pending);
+	    assert(owner_pool.Thread_index() == owner_index && "Tasks_Group used from a thread that is not its owner" );
+		unsigned round = 0;
+		while (pending.load(std::memory_order_acquire) != 0)
+        {
+            if(!owner_pool.Try_run_one_task())
+            {
+                 detail::Back_off(round);
+                 if(round < detail::spin_pause_rounds)
+                 ++ round;
+            }
+            else
+            {
+                round = 0;
+            }
+        }
+		Destroy_tasks_and_reset();
 	}
 
-private:
 
-	Loom::Thread_Pool& pool;
-	std::atomic<int> pending{0};
-};
+private:
+    static constexpr std::size_t tasks_per_block = 64;
+    struct Task_block
+    {
+        alignas(Task) std::byte bytes[tasks_per_block * sizeof(Task)];
+    };
+    static Thread_Pool& Pool_of_this_thread_or_terminate() noexcept
+    {
+        if ( Thread_Pool* const _pool = Thread_Pool::Pool_of_this_thread()) return *_pool;
+        assert(false && "Tasks_Group created on a thread with no pool: create a Thread_Registration first, or pass the pool explicitly");
+        std::fputs("Loom: Tasks_Group created on a thread with no pool\n", stderr);
+        std::terminate();
+    }
+    void* Storage_for_next_task() noexcept
+    {
+        const std::size_t block_index = task_count / tasks_per_block;
+        assert(block_index <= task_blocks.size());
+        if (block_index == task_blocks.size()) [[unlikely]]
+            task_blocks.push_back(std::make_unique_for_overwrite<Task_block>()) ;
+
+        std::byte* task_address = Get_task_adress(block_index);
+        assert(reinterpret_cast<std::uintptr_t>(task_address) % alignof(Task) == 0);
+        return task_address;
+    }
+    void Destroy_tasks_and_reset() noexcept
+    {
+        assert((pending.load(std::memory_order_relaxed)==0) && "Destroying tasks while some are still pending");
+        for( std::size_t index=0;index < task_count; ++index)
+        {
+            const std::size_t block_index = index / tasks_per_block;
+            std::byte* task_address = Get_task_adress(block_index);
+            Task* recovered_task = std::launder(reinterpret_cast<Task*>(task_address));
+            std::destroy_at(recovered_task);
+        }
+        task_count = 0;
+    }
+
+    std::byte* Get_task_adress(std::size_t index)
+    {
+       return  task_blocks[index]->bytes + (task_count % tasks_per_block) *sizeof(Task);
+    }
+
+	Loom::Thread_Pool& owner_pool;
+	[[maybe_unused]]const std::int32_t owner_index;
+	std::vector<std::unique_ptr<Task_block>> task_blocks;
+	std::size_t task_count{0};
+	alignas(64) std::atomic<int> pending{0};
+
+    };
+}

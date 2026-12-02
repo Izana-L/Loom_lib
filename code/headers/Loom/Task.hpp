@@ -8,7 +8,7 @@
 
 namespace Loom
 {
-    class Task
+    class alignas(64) Task
     {
 
     public:
@@ -71,4 +71,5 @@ namespace Loom
         std::atomic<int>* pending = nullptr;
     };
     static_assert(sizeof(Task) == 64, "Task must be exactly 64 bytes");
+    static_assert(alignof(Task) == 64, "Task must be align of 64 bytes");
 }
