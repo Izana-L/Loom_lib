@@ -82,26 +82,25 @@ private:
         if (block_index == task_blocks.size()) [[unlikely]]
             task_blocks.push_back(std::make_unique_for_overwrite<Task_block>()) ;
 
-        std::byte* task_address = Get_task_adress(block_index);
+        std::byte* task_address = Get_task_address(task_count);
         assert(reinterpret_cast<std::uintptr_t>(task_address) % alignof(Task) == 0);
         return task_address;
     }
     void Destroy_tasks_and_reset() noexcept
     {
         assert((pending.load(std::memory_order_relaxed)==0) && "Destroying tasks while some are still pending");
-        for( std::size_t index=0;index < task_count; ++index)
+        for (std::size_t index = 0; index < task_count; ++index)
         {
-            const std::size_t block_index = index / tasks_per_block;
-            std::byte* task_address = Get_task_adress(block_index);
+            std::byte* task_address = Get_task_address(index);
             Task* recovered_task = std::launder(reinterpret_cast<Task*>(task_address));
             std::destroy_at(recovered_task);
         }
         task_count = 0;
     }
 
-    std::byte* Get_task_adress(std::size_t index)
+    std::byte* Get_task_address(std::size_t task_index) noexcept
     {
-       return  task_blocks[index]->bytes + (task_count % tasks_per_block) *sizeof(Task);
+        return task_blocks[task_index / tasks_per_block]->bytes + (task_index % tasks_per_block) * sizeof(Task);
     }
 
 	Loom::Thread_Pool& owner_pool;
