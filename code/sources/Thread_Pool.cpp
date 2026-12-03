@@ -8,8 +8,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-
-
+#include <optional>
+#include <algorithm>
 // ---- File-local helpers ----
 // the xorshift32 generator used to pick
 // the first victim
@@ -97,7 +97,7 @@ namespace Loom
             if (requested_worker_count == 0)
                 return std::min(max_workers, by_default);
             assert(requested_worker_count <= max_workers);
-            return requested_worker_count;
+            return std::min(requested_worker_count, max_workers);
     }
     void Thread_Pool::Stop_and_join_workers() noexcept
     {
