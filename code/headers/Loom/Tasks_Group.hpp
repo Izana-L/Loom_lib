@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <cstdio>
+#include <exception>
 #include <new>
 #include <utility>
 
