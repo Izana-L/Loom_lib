@@ -5,6 +5,7 @@
 #include <Loom/Task.hpp>
 #include <Loom/Chase_Lev_Deque.hpp>
 #include <Loom/Parker.hpp>
+#include <Loom/detail/Cache_line.hpp>
 #include <thread>
 #include <vector>
 #include <memory>
@@ -53,16 +54,16 @@ namespace Loom
         // Schedule_task pushes to the caller's own deque, or runs the task inline if it is full.
         // Try_run_one_task lets a waiting thread help with pending work instead of blocking.
         void Schedule_task(Task* task) noexcept;
-        bool Try_run_one_task() noexcept;
-        void Park_until_group_signal(const Group_counter& group_counter) noexcept;
+        bool Try_run_one() noexcept;
+        void Park_waiter(const Group_counter& group_counter) noexcept;
 
         // ---- Queries ----
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
         static std::int32_t Task_depth_of_this_thread() noexcept { return this_thread_identity.task_depth; }
-        int32_t  Thread_index() const noexcept{ return Participant_index_of_this_thread();}
+        int32_t  Thread_index() const noexcept{ return Slot_index_of_this_thread();}
         unsigned Worker_count() const noexcept{return worker_count;}
-        unsigned Thread_count() const noexcept{return participant_count;}
+        unsigned Thread_count() const noexcept{return slot_count;}
 
 
     private:
@@ -72,16 +73,16 @@ namespace Loom
         // external slot) owns a work deque and a parker. The participant array never changes
         // size, so thieves can scan it without locking.
         static constexpr unsigned max_workers = 64;
-        struct Participant
+        struct Slot
         {
             Task_deque work_deque;
             std::atomic<bool> is_registered{false};
             std::atomic<bool> is_waiting{false};
             Parker parker;
             std::uint32_t random_state;
-            unsigned last_successful_victim;
-            explicit Participant(std::int64_t capacity, unsigned index ): work_deque(capacity)
-                                                                        , random_state((index + 1u) * 0x9E3779B9u),last_successful_victim{index}
+            unsigned last_victim;
+            explicit Slot(std::int64_t capacity, unsigned index ): work_deque(capacity)
+                                                                        , random_state((index + 1u) * 0x9E3779B9u),last_victim{index}
             {}
         };
 
@@ -98,7 +99,8 @@ namespace Loom
         // Which slot of this pool the calling thread owns. Every lookup goes through
         // Participant_index_of_this_thread. Registering and unregistering an external thread
         // is done only through Thread_Registration.
-        int Participant_index_of_this_thread() const noexcept;
+        int Slot_index_of_this_thread() const noexcept;
+        Slot& Self() noexcept;
         [[nodiscard]] int Register_current_thread() noexcept;
         void Unregister_current_thread() noexcept;
 
@@ -124,13 +126,13 @@ namespace Loom
         // counts it as searching, and only then unparks it.
         void Start_searching() noexcept;
         void Stop_searching() noexcept;
-        bool Wake_one_idle_worker() noexcept;
+        void Wake_one_idle_worker() noexcept;
 
         // ---- Task execution ----
         // The only place that runs a task: read pending, Run(), then decrement pending.
         // After the decrement the Task and its Group may already be destroyed,
         // so nothing may touch them.
-        void Run_and_complete(Task* task) noexcept;
+        void Execute(Task* task) noexcept;
 
         // ---- Data ----
         // Declaration order matters: members are initialized in this order (participant_count
@@ -138,11 +140,11 @@ namespace Loom
         // often sit on their own cache lines.
         inline static constinit thread_local detail::Thread_identity this_thread_identity{};
         const unsigned worker_count;
-        const unsigned participant_count;
-        std::vector<std::unique_ptr<Participant>> participants;
-        std::atomic<bool> shutdown_requested{false};
-        alignas(64) std::atomic<std::uint64_t> idle_worker_mask{0};
-        alignas(64) std::atomic<std::int32_t> searching_worker_count{0};
+        const unsigned slot_count;
+        std::vector<std::unique_ptr<Slot>> slots;
+        std::atomic<bool> stopping{false};
+        alignas(detail::cache_line_size) std::atomic<std::uint64_t> idle_worker_mask{0};
+        alignas(detail::cache_line_size) std::atomic<std::int32_t> searching_worker_count{0};
         std::vector<std::thread> worker_threads;
 
 

@@ -7,7 +7,7 @@ namespace Loom
     class Parker
     {
     private:
-        std::atomic<std::uint32_t> wake_notice{0};   // 0 = sin aviso, 1 = aviso
+        std::atomic<std::uint32_t> wake_notice{0};
     public:
         Parker() = default;
         Parker(const Parker&) = delete;

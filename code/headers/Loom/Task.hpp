@@ -3,19 +3,20 @@
 #include <cassert>
 #include <type_traits>
 #include <cstddef>
+#include <cstdint>
 #include <new>
 #include <utility>
-
+#include <Loom/detail/Cache_line.hpp>
 namespace Loom
 {
     struct Group_counter
     {
-        alignas(64) std::atomic<int> pending{0};
+        alignas(detail::cache_line_size) std::atomic<int> pending{0};
         std::int32_t owner_index;
         explicit Group_counter(std::int32_t owner) noexcept : owner_index(owner) {}
     };
 
-    class alignas(64) Task
+    class alignas(detail::cache_line_size) Task
     {
 
     public:
@@ -45,7 +46,7 @@ namespace Loom
 
         // ---- Execution ----
         // Run invokes the callable and destroys it; the pool calls it exactly once.
-        // Pending returns the group's counter. The pool reads it before Run, because
+        // Counter returns the group's counter. The pool reads it before Run, because
         // after the decrement the Task may no longer exist.
         void Run() noexcept
         {

@@ -23,7 +23,6 @@ namespace  Loom
         [[nodiscard]] explicit Thread_Registration(Thread_Pool& _pool) noexcept: pool(_pool),participant_index(pool.Register_current_thread())
     	{
 
-    		assert(participant_index != detail::no_participant && "No free external slot in the Thread_Pool: increase Pool_Config::max_external_threads");
     		if ( participant_index == detail::no_participant ) [[unlikely]]
     		{
                 std::fputs("Loom: no free external slot in the Thread_Pool\n", stderr);

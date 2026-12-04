@@ -4,8 +4,7 @@
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Task.hpp>
 #include <cassert>
-#include<atomic>
-#include<cassert>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,7 +23,8 @@ namespace Loom
 public:
 
     [[nodiscard]] Tasks_Group() noexcept : Tasks_Group(Pool_of_this_thread_or_terminate()){}
-    [[nodiscard]] explicit Tasks_Group(Thread_Pool& _pool) noexcept :owner_pool(_pool),group_counter(owner_pool.Thread_index())
+    [[nodiscard]] explicit Tasks_Group(Thread_Pool& _pool) noexcept
+    :pool(_pool), creation_depth(Thread_Pool::Task_depth_of_this_thread()),group_counter(pool.Thread_index())
     {
         assert(group_counter.owner_index != detail::no_participant && "Tasks_Group created on a thread with no slot in this pool: create a Thread_Registration first");
     }
@@ -38,41 +38,25 @@ public:
 	Tasks_Group& operator=(const Tasks_Group&) = delete;
 	template <typename F> void Submit(F&& function) noexcept
 	{
-	    assert(owner_pool.Thread_index() == owner_index && "Tasks_Group used from a thread that is not its owner" );
+	    assert(owner_pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
 		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
             && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
-		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter.pending) ;
+		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter) ;
 		++task_count;
 		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
-		owner_pool.Schedule_task(task);
+		pool.Schedule_task(task);
 	}
 	void Wait() noexcept
 	{
 	    assert(owner_pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
 		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
             && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
-		unsigned round = 0;
-		while (group_counter.pending.load(std::memory_order_acquire) != 0)
-        {
-            if(!owner_pool.Try_run_one_task())
-            {
-                if (round < detail::spin_total_rounds)
-                {
-                    detail::Back_off(round);
-                    ++round;
-                }
-                else
-                {
-                    owner_pool.Park_until_group_signal(group_counter);
-                    round = 0;
-                }
-            }
-            else
-            {
-
-                round = 0;
-            }
-        }
+		for (unsigned round = 0; group_counter.pending.load(std::memory_order_acquire) != 0; )
+		{
+            if (pool.Try_run_one()) round = 0;
+            else if (round < detail::spin_total_rounds) detail::Back_off(round++);
+            else { pool.Park_waiter(group_counter); round = 0; }
+		}
 		Destroy_tasks_and_reset();
 	}
 
@@ -102,7 +86,7 @@ private:
     }
     void Destroy_tasks_and_reset() noexcept
     {
-        assert((pending.load(std::memory_order_relaxed)==0) && "Destroying tasks while some are still pending");
+        assert((group_counter.pending.load(std::memory_order_relaxed)==0) && "Destroying tasks while some are still pending");
         for (std::size_t index = 0; index < task_count; ++index)
         {
             std::byte* task_address = Get_task_address(index);
@@ -117,7 +101,7 @@ private:
         return task_blocks[task_index / tasks_per_block]->bytes + (task_index % tasks_per_block) * sizeof(Task);
     }
 
-	Loom::Thread_Pool& owner_pool;
+	Loom::Thread_Pool& pool;
 	[[maybe_unused]] std::int32_t creation_depth{0};
 	std::vector<std::unique_ptr<Task_block>> task_blocks;
 	std::size_t task_count{0};
