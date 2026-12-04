@@ -144,7 +144,7 @@ namespace Loom
         std::vector<std::unique_ptr<Slot>> slots;
         std::atomic<bool> stopping{false};
         alignas(detail::cache_line_size) std::atomic<std::uint64_t> idle_worker_mask{0};
-        alignas(detail::cache_line_size) std::atomic<std::int32_t> searching_worker_count{0};
+        std::atomic<std::int32_t> searching_worker_count{0};
         std::vector<std::thread> worker_threads;
 
 

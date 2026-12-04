@@ -62,6 +62,7 @@ public:
 
 private:
     static constexpr std::size_t tasks_per_block = 64;
+    static constexpr std::size_t inline_tasks = 4;
     struct Task_block
     {
         alignas(Task) std::byte bytes[tasks_per_block * sizeof(Task)];
@@ -75,10 +76,13 @@ private:
     }
     void* Storage_for_next_task() noexcept
     {
-        const std::size_t block_index = task_count / tasks_per_block;
-        assert(block_index <= task_blocks.size());
-        if (block_index == task_blocks.size()) [[unlikely]]
-            task_blocks.push_back(std::make_unique_for_overwrite<Task_block>()) ;
+        if (task_count >= inline_tasks)
+        {
+            const std::size_t block_index = (task_count - inline_tasks) / tasks_per_block;
+            assert(block_index <= task_blocks.size());
+            if (block_index == task_blocks.size()) [[unlikely]]
+                task_blocks.push_back(std::make_unique_for_overwrite<Task_block>());
+        }
 
         std::byte* task_address = Get_task_address(task_count);
         assert(reinterpret_cast<std::uintptr_t>(task_address) % alignof(Task) == 0);
@@ -96,9 +100,14 @@ private:
         task_count = 0;
     }
 
-    std::byte* Get_task_address(std::size_t task_index) noexcept
+
+
+
+    std::byte* Get_task_address(std::size_t index) noexcept
     {
-        return task_blocks[task_index / tasks_per_block]->bytes + (task_index % tasks_per_block) * sizeof(Task);
+        if (index < inline_tasks) return inline_bytes + index * sizeof(Task);
+        index -= inline_tasks;
+        return task_blocks[index / tasks_per_block]->bytes + (index% tasks_per_block) * sizeof(Task);
     }
 
 	Loom::Thread_Pool& pool;
@@ -106,6 +115,7 @@ private:
 	std::vector<std::unique_ptr<Task_block>> task_blocks;
 	std::size_t task_count{0};
 	Group_counter group_counter;
+	alignas(Task) std::byte inline_bytes[inline_tasks * sizeof(Task)];
 
     };
 }

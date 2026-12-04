@@ -52,15 +52,14 @@ namespace Loom
     {
         assert(this_thread_identity.joined_pool != this
                && "Thread_Pool destroyed from one of its own threads (a worker or a thread still registered in it)");
-
         assert(No_external_thread_registered()
                && "Thread_Pool destroyed while an external thread is still registered: destroy its Thread_Registration first");
-
         assert(All_deques_empty()
                && "Thread_Pool destroyed with pending tasks: every Group must finish waiting before the pool is destroyed");
-        Stop_and_join_workers();
         assert(No_thread_waiting()
                && "Thread_Pool destroyed while a thread is marked as sleeping in Tasks_Group::Wait: every Group must finish waiting before the pool is destroyed");
+        Stop_and_join_workers();
+
     }
 
     // ---- Submitting and helping ----
@@ -341,7 +340,7 @@ namespace Loom
         task->Run();
         --this_thread_identity.task_depth;
         const std::size_t owner = static_cast<size_t>(group_counter->owner_index);
-        assert(group_counter->owner_index >= 0 && owner < participant_count
+        assert(group_counter->owner_index >= 0 && owner < slot_count
                && "Group counter has an owner index outside this pool");
         if (group_counter->pending.fetch_sub(1) == 1)
         {
