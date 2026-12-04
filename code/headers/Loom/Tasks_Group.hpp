@@ -18,14 +18,15 @@
 namespace Loom
 {
 
+
     class Tasks_Group
     {
 public:
 
     [[nodiscard]] Tasks_Group() noexcept : Tasks_Group(Pool_of_this_thread_or_terminate()){}
-    [[nodiscard]] explicit Tasks_Group(Thread_Pool& _pool) noexcept : owner_pool(_pool),owner_index(owner_pool.Thread_index())
+    [[nodiscard]] explicit Tasks_Group(Thread_Pool& _pool) noexcept :owner_pool(_pool),group_counter(owner_pool.Thread_index())
     {
-        assert(owner_index != detail::no_participant && "Tasks_Group created on a thread with no slot in this pool: create a Thread_Registration first");
+        assert(group_counter.owner_index != detail::no_participant && "Tasks_Group created on a thread with no slot in this pool: create a Thread_Registration first");
     }
 
 	~Tasks_Group()
@@ -38,31 +39,42 @@ public:
 	template <typename F> void Submit(F&& function) noexcept
 	{
 	    assert(owner_pool.Thread_index() == owner_index && "Tasks_Group used from a thread that is not its owner" );
-		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), pending) ;
+		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
+            && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
+		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter.pending) ;
 		++task_count;
-		pending.fetch_add(1,std::memory_order_relaxed);
+		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
 		owner_pool.Schedule_task(task);
 	}
 	void Wait() noexcept
 	{
-	    assert(owner_pool.Thread_index() == owner_index && "Tasks_Group used from a thread that is not its owner" );
+	    assert(owner_pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
+		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
+            && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
 		unsigned round = 0;
-		while (pending.load(std::memory_order_acquire) != 0)
+		while (group_counter.pending.load(std::memory_order_acquire) != 0)
         {
             if(!owner_pool.Try_run_one_task())
             {
-                 detail::Back_off(round);
-                 if(round < detail::spin_pause_rounds)
-                 ++ round;
+                if (round < detail::spin_total_rounds)
+                {
+                    detail::Back_off(round);
+                    ++round;
+                }
+                else
+                {
+                    owner_pool.Park_until_group_signal(group_counter);
+                    round = 0;
+                }
             }
             else
             {
+
                 round = 0;
             }
         }
 		Destroy_tasks_and_reset();
 	}
-
 
 private:
     static constexpr std::size_t tasks_per_block = 64;
@@ -106,10 +118,10 @@ private:
     }
 
 	Loom::Thread_Pool& owner_pool;
-	[[maybe_unused]]const std::int32_t owner_index;
+	[[maybe_unused]] std::int32_t creation_depth{0};
 	std::vector<std::unique_ptr<Task_block>> task_blocks;
 	std::size_t task_count{0};
-	alignas(64) std::atomic<int> pending{0};
+	Group_counter group_counter;
 
     };
 }

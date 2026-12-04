@@ -29,6 +29,7 @@ namespace Loom
         {
             Thread_Pool* joined_pool = nullptr;
             std::int32_t participant_index = no_participant;
+            std::int32_t task_depth = 0;
         };
     }
 
@@ -53,10 +54,12 @@ namespace Loom
         // Try_run_one_task lets a waiting thread help with pending work instead of blocking.
         void Schedule_task(Task* task) noexcept;
         bool Try_run_one_task() noexcept;
+        void Park_until_group_signal(const Group_counter& group_counter) noexcept;
 
         // ---- Queries ----
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
+        static std::int32_t Task_depth_of_this_thread() noexcept { return this_thread_identity.task_depth; }
         int32_t  Thread_index() const noexcept{ return Participant_index_of_this_thread();}
         unsigned Worker_count() const noexcept{return worker_count;}
         unsigned Thread_count() const noexcept{return participant_count;}
@@ -73,6 +76,7 @@ namespace Loom
         {
             Task_deque work_deque;
             std::atomic<bool> is_registered{false};
+            std::atomic<bool> is_waiting{false};
             Parker parker;
             std::uint32_t random_state;
             unsigned last_successful_victim;
@@ -80,12 +84,7 @@ namespace Loom
                                                                         , random_state((index + 1u) * 0x9E3779B9u),last_successful_victim{index}
             {}
         };
-        enum Pool_state : std::uint32_t
-        {
-            Running,
-            Stopping,
-            Stopped
-        };
+
         // ---- Startup and shutdown ----
         // Helpers for the constructor and the destructor: resolving the worker count,
         // stopping and joining the workers, and the debug checks of the destruction preconditions.
@@ -93,6 +92,7 @@ namespace Loom
         void Stop_and_join_workers() noexcept;
         bool No_external_thread_registered() const noexcept;
         bool All_deques_empty() const noexcept;
+        bool No_thread_waiting() const noexcept;
 
         // ---- Thread identity and registration ----
         // Which slot of this pool the calling thread owns. Every lookup goes through
@@ -130,7 +130,7 @@ namespace Loom
         // The only place that runs a task: read pending, Run(), then decrement pending.
         // After the decrement the Task and its Group may already be destroyed,
         // so nothing may touch them.
-        static void Run_and_complete(Task* task) noexcept;
+        void Run_and_complete(Task* task) noexcept;
 
         // ---- Data ----
         // Declaration order matters: members are initialized in this order (participant_count

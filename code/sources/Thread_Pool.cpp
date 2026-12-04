@@ -59,6 +59,8 @@ namespace Loom
         assert(All_deques_empty()
                && "Thread_Pool destroyed with pending tasks: every Group must finish waiting before the pool is destroyed");
         Stop_and_join_workers();
+        assert(No_thread_waiting()
+               && "Thread_Pool destroyed while a thread is marked as sleeping in Tasks_Group::Wait: every Group must finish waiting before the pool is destroyed");
     }
 
     // ---- Submitting and helping ----
@@ -88,6 +90,25 @@ namespace Loom
         if (!task) return false;
         Run_and_complete(task);
         return true;
+    }
+    void Thread_Pool::Park_until_group_signal(const Group_counter& group_counter) noexcept
+    {
+        const int _index = Participant_index_of_this_thread();
+        Participant& _self = *participants[static_cast<unsigned>(_index)];
+        int _pending = group_counter.pending.load();
+        assert(index == group_counter.owner_index);
+        _self.is_waiting.store(true);
+
+        if (_pending ==0)
+        {
+           if (!_self.is_waiting.exchange(false))
+               _self.parker.Park();
+            return;
+        }
+        assert(!self.is_waiting.load()
+               && "Returned from Park with the waiting flag still set: Park consumed a stale notice instead of a claim");
+        _self.parker.Park();
+        return;
     }
     // ---- Startup and shutdown ----
     unsigned Thread_Pool::Resolve_worker_count(unsigned requested_worker_count)noexcept
@@ -123,6 +144,14 @@ namespace Loom
         }
         return true;
     }
+    bool Thread_Pool::No_thread_waiting() const noexcept
+    {
+        for (unsigned index = 0; index < participant_count; ++index)
+        {
+            if(participants[index]->is_waiting.load())return false;
+        }
+        return true;
+    }
     // ---- Thread identity and registration ----
     int Thread_Pool::Participant_index_of_this_thread() const noexcept
     {
@@ -143,6 +172,8 @@ namespace Loom
             {
                 assert(participants[index]->work_deque.Empty()
                        && "Acquired an external slot whose deque is not empty: its previous owner released it with pending tasks");
+                assert(!participants[index]->is_waiting.load()
+                       && "Acquired an external slot whose waiting flag is still set: its previous owner released it while sleeping in Tasks_Group::Wait");
                 this_thread_identity.joined_pool = this;
                 this_thread_identity.participant_index = static_cast<int>(index);
                 return static_cast<int>(index);
@@ -154,12 +185,16 @@ namespace Loom
     void Thread_Pool::Unregister_current_thread() noexcept
     {
         assert(Participant_index_of_this_thread() >= static_cast<int>(worker_count)
-               && "Thread is not registered as an external thread of this pool: it was never registered,it belongs to another pool, or it is a worker");
-        unsigned released_index = static_cast<unsigned>(this_thread_identity.participant_index);
-        assert(participants[released_index]->work_deque.Empty()
-               && "Releasing an external slot with pending tasks: wait for every Group that submitted from this thread before destroying its Thread_Registration");
+            && "Thread is not registered as an external thread of this pool: it was never registered,it belongs to another pool, or it is a worker");
+        Participant& self   = *participants[static_cast<unsigned>(this_thread_identity.participant_index)];
+        assert(self.work_deque.Empty()
+            && "Releasing an external slot with pending tasks: wait for every Group that submitted from this thread before destroying its Thread_Registration");
+        assert(self.is_waiting.load() == false
+            && "Releasing an external slot with its waiting flag set: the flag must be cleared before Tasks_Group::Wait returns");
+        assert(this_thread_identity.task_depth == 0
+               && "Releasing an external slot from inside a task: the Thread_Registration must be destroyed outside any task");
         this_thread_identity = detail::Thread_identity{};
-        participants[released_index]->is_registered.store(false, std::memory_order_release);
+        self.is_registered.store(false, std::memory_order_release);
     }
     // ---- Worker loop ----
     void Thread_Pool::Worker_loop(unsigned worker_index) noexcept
@@ -305,11 +340,21 @@ namespace Loom
     // ---- Task execution ----
     void Thread_Pool::Run_and_complete(Task* task) noexcept
     {
-            assert(task != nullptr && "Run_and_complete called with a null Task");
-            std::atomic<int>* group_pending = task->Pending();
-            assert(group_pending != nullptr && "Task has no pending counter");
-            task->Run();
-            group_pending->fetch_sub(1,std::memory_order_release);
+        assert(task != nullptr && "Run_and_complete called with a null Task");
+        Group_counter* group_counter = task->Counter();
+        assert(group_counter != nullptr && "Task has no group counter");
+        ++this_thread_identity.task_depth;
+        task->Run();
+        --this_thread_identity.task_depth;
+        const std::size_t owner = static_cast<size_t>(group_counter->owner_index);
+        assert(owner >= 0 && static_cast<unsigned>(owner) < participant_count
+               && "Group counter has an owner index outside this pool");
+        if (group_counter->pending.fetch_sub(1) == 1)
+        {
+            Participant& waiter = *participants[owner];
+            if (waiter.is_waiting.load() && waiter.is_waiting.exchange(false))
+                waiter.parker.Unpark();
+        }
     }
 
 }
