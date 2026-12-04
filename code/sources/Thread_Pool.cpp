@@ -170,9 +170,9 @@ namespace Loom
                                                                            std::memory_order_acquire,
                                                                            std::memory_order_relaxed))
             {
-                assert(participants[index]->work_deque.Empty()
+                assert(slots[index]->work_deque.Empty()
                        && "Acquired an external slot whose deque is not empty: its previous owner released it with pending tasks");
-                assert(!participants[index]->is_waiting.load()
+                assert(!slots[index]->is_waiting.load()
                        && "Acquired an external slot whose waiting flag is still set: its previous owner released it while sleeping in Tasks_Group::Wait");
                 this_thread_identity.joined_pool = this;
                 this_thread_identity.participant_index = static_cast<int>(index);
@@ -184,7 +184,7 @@ namespace Loom
 
     void Thread_Pool::Unregister_current_thread() noexcept
     {
-        assert(Participant_index_of_this_thread() >= static_cast<int>(worker_count)
+        assert(Slot_index_of_this_thread() >= static_cast<int>(worker_count)
             && "Thread is not registered as an external thread of this pool: it was never registered,it belongs to another pool, or it is a worker");
         Slot& self   = Self();
         assert(self.work_deque.Empty()
@@ -248,7 +248,7 @@ namespace Loom
         if (stolen_task == nullptr)
         {
             own_parker.Park();
-            assert((shutdown_requested.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
+            assert((stopping.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
                    && "Worker returned from Park with its idle bit still set: Park consumed a stale notice instead of a claim");
             return nullptr;
 
@@ -291,10 +291,10 @@ namespace Loom
     }
     Task* Thread_Pool::Steal_from(unsigned victim_index) noexcept
 	{
-	    assert(victim_index < participant_count);
+	    assert(victim_index < slot_count);
 	    while (true)
 		{
-            const Task_deque::Steal_result result = slots[victim_index]->work_deque.Steal();///////////////////////////////////////
+            const Task_deque::Steal_result result = slots[victim_index]->work_deque.Steal();
             if (result.status != Steal_status::Lost_race) return result.value;
             detail::Cpu_pause();
 		}

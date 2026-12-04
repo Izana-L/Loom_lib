@@ -38,7 +38,7 @@ public:
 	Tasks_Group& operator=(const Tasks_Group&) = delete;
 	template <typename F> void Submit(F&& function) noexcept
 	{
-	    assert(owner_pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
+	    assert(pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
 		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
             && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
 		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter) ;
@@ -48,7 +48,7 @@ public:
 	}
 	void Wait() noexcept
 	{
-	    assert(owner_pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
+	    assert(pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
 		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
             && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
 		for (unsigned round = 0; group_counter.pending.load(std::memory_order_acquire) != 0; )

@@ -31,7 +31,7 @@ namespace  Loom
     	}
     	~Thread_Registration()
     	{
-    	    assert(pool.Participant_index_of_this_thread() == participant_index && "Thread_Registration destroyed on a different thread from the one that created it");
+    	    assert(pool.Slot_index_of_this_thread() == participant_index && "Thread_Registration destroyed on a different thread from the one that created it");
     		pool.Unregister_current_thread();
     	}
 
