@@ -77,12 +77,12 @@ namespace Loom
     }
     bool Thread_Pool::Try_run_one() noexcept
     {
-        const int index = Slot_index_of_this_thread();
+        const unsigned index = Slot_index_of_this_thread();
         assert(index != detail::no_participant &&
                 "Try_run_one_task called from a thread without a slot in this pool: create a Thread_Registration first");
-        Slot& self = *slots[static_cast<size_t>(index)];
+        Slot& self = *slots[index];
         Task* task = self.work_deque.Pop().value_or(nullptr);
-        if (!task) task = Find_task_by_stealing(static_cast<unsigned>(index));
+        if (!task) task = Find_task_by_stealing(index);
         if (!task) return false;
         Execute(task);
         return true;
@@ -146,18 +146,18 @@ namespace Loom
         return true;
     }
     // ---- Thread identity and registration ----
-    int Thread_Pool::Slot_index_of_this_thread() const noexcept
+    unsigned Thread_Pool::Slot_index_of_this_thread() const noexcept
     {
         return this_thread_identity.joined_pool == this ? this_thread_identity.participant_index : detail::no_participant;
     }
     Thread_Pool::Slot& Thread_Pool::Self() noexcept
     {
-        const int index = Slot_index_of_this_thread();
+        const unsigned index = Slot_index_of_this_thread();
         assert(index != detail::no_participant
                && "Called from a thread without a slot in this pool: create a Thread_Registration first");
-        return *slots[static_cast<std::size_t>(index)];
+        return *slots[index];
     }
-    int Thread_Pool::Register_current_thread() noexcept
+    unsigned Thread_Pool::Register_current_thread() noexcept
     {
         assert(this_thread_identity.joined_pool == nullptr
                && "Thread already belongs to a Thread_Pool: it is a worker, or it is already registered in this or another pool");
@@ -174,8 +174,8 @@ namespace Loom
                 assert(!slots[index]->is_waiting.load()
                        && "Acquired an external slot whose waiting flag is still set: its previous owner released it while sleeping in Tasks_Group::Wait");
                 this_thread_identity.joined_pool = this;
-                this_thread_identity.participant_index = static_cast<int>(index);
-                return static_cast<int>(index);
+                this_thread_identity.participant_index = index;
+                return index;
             }
         }
         return detail::no_participant;
@@ -183,7 +183,7 @@ namespace Loom
 
     void Thread_Pool::Unregister_current_thread() noexcept
     {
-        assert(Slot_index_of_this_thread() >= static_cast<int>(worker_count)
+        assert(Slot_index_of_this_thread() >= worker_count
             && "Thread is not registered as an external thread of this pool: it was never registered,it belongs to another pool, or it is a worker");
         Slot& self   = Self();
         assert(self.work_deque.Empty()
@@ -198,7 +198,7 @@ namespace Loom
     // ---- Worker loop ----
     void Thread_Pool::Worker_loop(unsigned worker_index) noexcept
     {
-        this_thread_identity = detail::Thread_identity{this, static_cast<std::int32_t>(worker_index)};
+        this_thread_identity = detail::Thread_identity{this, worker_index};
         Slot& self = *slots[worker_index];
         while(true)
         {
@@ -339,7 +339,7 @@ namespace Loom
         ++this_thread_identity.task_depth;
         task->Run();
         --this_thread_identity.task_depth;
-        const std::size_t owner = static_cast<size_t>(group_counter->owner_index);
+        const unsigned owner = group_counter->owner_index;
         assert(group_counter->owner_index >= 0 && owner < slot_count
                && "Group counter has an owner index outside this pool");
         if (group_counter->pending.fetch_sub(1) == 1)

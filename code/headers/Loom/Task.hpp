@@ -12,8 +12,8 @@ namespace Loom
     struct Group_counter
     {
         alignas(detail::cache_line_size) std::atomic<int> pending{0};
-        std::int32_t owner_index;
-        explicit Group_counter(std::int32_t owner) noexcept : owner_index(owner) {}
+        const unsigned owner_index;
+        explicit Group_counter(const unsigned owner) noexcept : owner_index(owner) {}
     };
 
     class alignas(detail::cache_line_size) Task

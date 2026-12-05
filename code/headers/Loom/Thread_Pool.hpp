@@ -24,12 +24,12 @@ namespace Loom
 
     namespace detail
     {
-        inline constexpr int no_participant = -1;
+        inline constexpr unsigned no_participant = ~0u;
 
         struct Thread_identity
         {
             Thread_Pool* joined_pool = nullptr;
-            std::int32_t participant_index = no_participant;
+            unsigned participant_index = no_participant;
             std::int32_t task_depth = 0;
         };
     }
@@ -61,7 +61,7 @@ namespace Loom
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
         static std::int32_t Task_depth_of_this_thread() noexcept { return this_thread_identity.task_depth; }
-        int32_t  Thread_index() const noexcept{ return Slot_index_of_this_thread();}
+        unsigned  Thread_index() const noexcept{ return Slot_index_of_this_thread();}
         unsigned Worker_count() const noexcept{return worker_count;}
         unsigned Thread_count() const noexcept{return slot_count;}
 
@@ -99,9 +99,9 @@ namespace Loom
         // Which slot of this pool the calling thread owns. Every lookup goes through
         // Participant_index_of_this_thread. Registering and unregistering an external thread
         // is done only through Thread_Registration.
-        int Slot_index_of_this_thread() const noexcept;
+        unsigned Slot_index_of_this_thread() const noexcept;
         Slot& Self() noexcept;
-        [[nodiscard]] int Register_current_thread() noexcept;
+        [[nodiscard]] unsigned Register_current_thread() noexcept;
         void Unregister_current_thread() noexcept;
 
         // ---- Worker loop ----

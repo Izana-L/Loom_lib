@@ -43,6 +43,6 @@ namespace  Loom
         // pool must be declared before participant_index: participant_index is
         // initialized by calling pool.Register_current_thread().
         Thread_Pool& pool;
-        const int participant_index;
+        const unsigned participant_index;
     };
 }
