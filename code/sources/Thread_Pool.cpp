@@ -6,7 +6,6 @@
 #include <atomic>
 #include <cassert>
 #include <bit>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <algorithm>
@@ -52,14 +51,8 @@ namespace Loom
     {
         assert(this_thread_identity.joined_pool != this
                && "Thread_Pool destroyed from one of its own threads (a worker or a thread still registered in it)");
-        assert(No_external_thread_registered()
-               && "Thread_Pool destroyed while an external thread is still registered: destroy its Thread_Registration first");
-        assert(All_deques_empty()
-               && "Thread_Pool destroyed with pending tasks: every Group must finish waiting before the pool is destroyed");
-        assert(No_thread_waiting()
-               && "Thread_Pool destroyed while a thread is marked as sleeping in Tasks_Group::Wait: every Group must finish waiting before the pool is destroyed");
+        Assert_idle();
         Stop_and_join_workers();
-
     }
 
     // ---- Submitting and helping ----
@@ -121,29 +114,18 @@ namespace Loom
         for (std::thread& thread : worker_threads)
             thread.join();
     }
-    bool Thread_Pool::No_external_thread_registered() const noexcept
+
+    void Thread_Pool::Assert_idle() const noexcept
     {
-        for (unsigned index = worker_count; index < slot_count; ++index)
+        for ([[maybe_unused]] const std::unique_ptr<Slot>& slot : slots)
         {
-            if(slots[index]->is_registered.load(std::memory_order_acquire))return false;
+            assert(!slot->is_registered.load()
+                   && "Thread_Pool destroyed while an external thread is still registered: destroy its Thread_Registration first");
+            assert(slot->work_deque.Empty()
+                   && "Thread_Pool destroyed with pending tasks: every Group must finish waiting before the pool is destroyed");
+            assert(!slot->is_waiting.load()
+                   && "Thread_Pool destroyed while a thread is marked as sleeping in Tasks_Group::Wait: every Group must finish waiting before the pool is destroyed");
         }
-        return true;
-    }
-    bool Thread_Pool::All_deques_empty() const noexcept
-    {
-        for (unsigned index = 0; index < slot_count; ++index)
-        {
-            if(!slots[index]->work_deque.Empty())return false;
-        }
-        return true;
-    }
-    bool Thread_Pool::No_thread_waiting() const noexcept
-    {
-        for (unsigned index = 0; index < slot_count; ++index)
-        {
-            if(slots[index]->is_waiting.load())return false;
-        }
-        return true;
     }
     // ---- Thread identity and registration ----
     unsigned Thread_Pool::Slot_index_of_this_thread() const noexcept
@@ -340,8 +322,7 @@ namespace Loom
         task->Run();
         --this_thread_identity.task_depth;
         const unsigned owner = group_counter->owner_index;
-        assert(group_counter->owner_index >= 0 && owner < slot_count
-               && "Group counter has an owner index outside this pool");
+        assert(owner < slot_count && "Group counter has an owner index outside this pool");
         if (group_counter->pending.fetch_sub(1) == 1)
         {
             Slot& waiter = *slots[owner];

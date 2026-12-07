@@ -38,9 +38,7 @@ public:
 	Tasks_Group& operator=(const Tasks_Group&) = delete;
 	template <typename F> void Submit(F&& function) noexcept
 	{
-	    assert(pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
-		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
-            && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
+	    Assert_owner_thread();
 		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter) ;
 		++task_count;
 		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
@@ -48,9 +46,7 @@ public:
 	}
 	void Wait() noexcept
 	{
-	    assert(pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
-		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
-            && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
+	    Assert_owner_thread();
 		for (unsigned round = 0; group_counter.pending.load(std::memory_order_acquire) != 0; )
 		{
             if (pool.Try_run_one()) round = 0;
@@ -100,9 +96,12 @@ private:
         task_count = 0;
     }
 
-
-
-
+    void Assert_owner_thread() const noexcept
+    {
+        assert(pool.Thread_index() == group_counter.owner_index && "Tasks_Group used from a thread that is not its owner" );
+		assert(Thread_Pool::Task_depth_of_this_thread() == creation_depth
+               && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
+    }
     std::byte* Get_task_address(std::size_t index) noexcept
     {
         if (index < inline_tasks) return inline_bytes + index * sizeof(Task);

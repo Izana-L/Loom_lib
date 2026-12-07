@@ -21,7 +21,19 @@ namespace Loom
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
     };
-
+    struct Pool_counters
+    {
+        std::uint64_t inline_executions = 0;
+        std::uint64_t worker_parks      = 0;
+        std::uint64_t worker_wakes      = 0;
+        std::uint64_t cancelled_sleeps  = 0;
+        std::uint64_t steals            = 0;
+        std::uint64_t last_victim_hits  = 0;
+        std::uint64_t lost_races        = 0;
+        std::uint64_t tasks_executed    = 0;
+        std::uint64_t waiter_parks      = 0;
+        std::uint64_t waiter_wakes      = 0;
+    };
     namespace detail
     {
         inline constexpr unsigned no_participant = ~0u;
@@ -64,7 +76,8 @@ namespace Loom
         unsigned  Thread_index() const noexcept{ return Slot_index_of_this_thread();}
         unsigned Worker_count() const noexcept{return worker_count;}
         unsigned Thread_count() const noexcept{return slot_count;}
-
+        Pool_counters Counters() const noexcept;
+        static bool Counters_enabled() noexcept;
 
     private:
 
@@ -73,6 +86,10 @@ namespace Loom
         // external slot) owns a work deque and a parker. The participant array never changes
         // size, so thieves can scan it without locking.
         static constexpr unsigned max_workers = 64;
+
+        enum class Counter : unsigned{ Inline_executions, Worker_parks, Worker_wakes,
+            Cancelled_sleeps, Steals, Last_victim_hits, Lost_races, Tasks_executed,
+            Waiter_parks, Waiter_wakes,Count };
         struct Slot
         {
             Task_deque work_deque;
@@ -81,19 +98,19 @@ namespace Loom
             Parker parker;
             std::uint32_t random_state;
             unsigned last_victim;
+            alignas(detail::cache_line_size)std::atomic<std::uint64_t> counters[static_cast<unsigned>(Counter::Count)]{};
             explicit Slot(std::int64_t capacity, unsigned index ): work_deque(capacity)
                                                                         , random_state((index + 1u) * 0x9E3779B9u),last_victim{index}
             {}
         };
 
+        void Count_event(Counter counter) noexcept;   // el único sitio que
         // ---- Startup and shutdown ----
         // Helpers for the constructor and the destructor: resolving the worker count,
         // stopping and joining the workers, and the debug checks of the destruction preconditions.
         static unsigned int Resolve_worker_count(unsigned requested_worker_count)noexcept;
         void Stop_and_join_workers() noexcept;
-        bool No_external_thread_registered() const noexcept;
-        bool All_deques_empty() const noexcept;
-        bool No_thread_waiting() const noexcept;
+        void Assert_idle() const noexcept;
 
         // ---- Thread identity and registration ----
         // Which slot of this pool the calling thread owns. Every lookup goes through

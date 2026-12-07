@@ -11,7 +11,7 @@ namespace Loom
 {
     struct Group_counter
     {
-        alignas(detail::cache_line_size) std::atomic<int> pending{0};
+        std::atomic<int> pending{0};
         const unsigned owner_index;
         explicit Group_counter(const unsigned owner) noexcept : owner_index(owner) {}
     };
@@ -54,7 +54,7 @@ namespace Loom
             invoker(storage);
             invoker = nullptr;
         }
-        Group_counter* Counter(){return counter;}
+        Group_counter* Counter() const{return counter;}
 
     private:
 
