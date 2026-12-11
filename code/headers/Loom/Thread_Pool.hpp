@@ -12,6 +12,7 @@
 #include <vector>
 #include <memory>
 #include <atomic>
+#include <optional>
 
 namespace Loom
 {
@@ -19,7 +20,7 @@ namespace Loom
     class Thread_Pool;
     struct Pool_Config
     {
-        std::optional<unsigned> requested_worker_count = 0;
+        std::optional<unsigned> requested_worker_count;
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
     };
