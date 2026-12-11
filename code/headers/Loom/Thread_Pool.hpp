@@ -1,7 +1,9 @@
 #pragma once
 
-#include <cassert>
+#include <array>
 #include <cstdint>
+#include <cstddef>
+#include <cassert>
 #include <Loom/Task.hpp>
 #include <Loom/Chase_Lev_Deque.hpp>
 #include <Loom/Parker.hpp>
@@ -21,19 +23,55 @@ namespace Loom
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
     };
+    enum class Pool_counter : unsigned
+    {
+        // ---- Execution ----
+        Executed_tasks,            // Every call to Execute, whatever its source. Counted by the executing thread after Run() and before decrementing pending.
+        Executed_on_full_deque,    // Tasks run inside Schedule_task because the deque was full. Subset of Executed_tasks.
+
+        // ---- Stealing ----
+        Steal_successes,           // Steals that returned Stolen, including the final round before parking and those made from Try_run_one.
+        Steal_last_victim_hits,    // Successful steals from the remembered last victim. Subset of Steal_successes.
+        Steal_lost_races,          // Every Lost_race result, that is, every retry on the same victim.
+
+        // ---- Worker sleep ----
+        Worker_sleeps,             // Park() calls after an empty final round: the worker really went to sleep.
+        Worker_sleeps_cancelled,   // Final round found a task and the idle bit was still set: nobody had claimed the worker.
+        Worker_wakes,              // Idle bits won in Wake_one_idle_worker. Counted by the waker before Unpark(). Excludes shutdown unparks.
+        Worker_wakes_while_awake,  // Final round found a task but the idle bit was already cleared: the Unpark() is only consumed. Subset of Worker_wakes.
+
+        // ---- Waiter sleep ----
+        Waiter_sleeps,             // Park() calls in Park_waiter with pending != 0: the waiter really went to sleep.
+        Waiter_wakes,              // Waiters woken by the thread that brought pending to 0 and won the exchange. Counted before Unpark().
+
+        Count                      // Not a counter: the number of counters.
+    };
+
+    constexpr std::size_t Counter_index(Pool_counter counter) noexcept
+    {
+        return static_cast<std::size_t>(counter);
+    }
+    inline constexpr std::size_t pool_counter_count = Counter_index(Pool_counter::Count);
+
     struct Pool_counters
     {
-        std::uint64_t inline_executions = 0;
-        std::uint64_t worker_parks      = 0;
-        std::uint64_t worker_wakes      = 0;
-        std::uint64_t cancelled_sleeps  = 0;
-        std::uint64_t steals            = 0;
-        std::uint64_t last_victim_hits  = 0;
-        std::uint64_t lost_races        = 0;
-        std::uint64_t tasks_executed    = 0;
-        std::uint64_t waiter_parks      = 0;
-        std::uint64_t waiter_wakes      = 0;
+        std::array<std::uint64_t, pool_counter_count> values{};
+
+        std::uint64_t operator[](Pool_counter counter) const noexcept
+        {
+            assert(Counter_index(counter) < pool_counter_count );
+            return values[Counter_index(counter)];
+        }
     };
+    inline Pool_counters operator-(const Pool_counters& after, const Pool_counters& before) noexcept
+    {
+        Pool_counters result{};
+        for (std::size_t i = 0;i < pool_counter_count ;++i)
+        {
+            assert(after.values[i] >= before.values[i]&& "Counter went backwards: arguments swapped or snapshots from different pools");
+            result.values[i] = after.values[i] - before.values[i];
+        }
+    }
     namespace detail
     {
         inline constexpr unsigned no_participant = ~0u;
@@ -86,10 +124,6 @@ namespace Loom
         // external slot) owns a work deque and a parker. The participant array never changes
         // size, so thieves can scan it without locking.
         static constexpr unsigned max_workers = 64;
-
-        enum class Counter : unsigned{ Inline_executions, Worker_parks, Worker_wakes,
-            Cancelled_sleeps, Steals, Last_victim_hits, Lost_races, Tasks_executed,
-            Waiter_parks, Waiter_wakes,Count };
         struct Slot
         {
             Task_deque work_deque;
@@ -98,13 +132,14 @@ namespace Loom
             Parker parker;
             std::uint32_t random_state;
             unsigned last_victim;
-            alignas(detail::cache_line_size)std::atomic<std::uint64_t> counters[static_cast<unsigned>(Counter::Count)]{};
+            alignas(detail::cache_line_size)
+            std::array<std::atomic<std::uint64_t>, pool_counter_count> counters{};
             explicit Slot(std::int64_t capacity, unsigned index ): work_deque(capacity)
                                                                         , random_state((index + 1u) * 0x9E3779B9u),last_victim{index}
             {}
         };
 
-        void Count_event(Counter counter) noexcept;   // el único sitio que
+        void Count_event(Slot& slot, Pool_counter counter) noexcept;
         // ---- Startup and shutdown ----
         // Helpers for the constructor and the destructor: resolving the worker count,
         // stopping and joining the workers, and the debug checks of the destruction preconditions.
@@ -135,7 +170,7 @@ namespace Loom
         // then a ring traversal from a random start that visits every slot except the caller's.
         // Lost_race is retried on the same victim and never treated as empty.
         Task* Find_task_by_stealing(unsigned thief_index) noexcept;
-        Task* Steal_from(unsigned victim_index) noexcept;
+        Task* Steal_from(Slot& thief, unsigned victim_index) noexcept;
 
         // ---- Searching count and wake-ups ----
         // searching_worker_count tracks the workers looking for work without having any.
@@ -149,7 +184,7 @@ namespace Loom
         // The only place that runs a task: read pending, Run(), then decrement pending.
         // After the decrement the Task and its Group may already be destroyed,
         // so nothing may touch them.
-        void Execute(Task* task) noexcept;
+        void Execute(Slot& self, Task* task) noexcept;
 
         // ---- Data ----
         // Declaration order matters: members are initialized in this order (participant_count

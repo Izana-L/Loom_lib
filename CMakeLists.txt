@@ -25,6 +25,7 @@ option(LOOM_BUILD_BENCHMARKS "Compilar el ejecutable de benchmarks Loom_bench"
 
 option(LOOM_INSTALL "Generar las reglas de install de Loom"
        ${PROJECT_IS_TOP_LEVEL})
+option(LOOM_FORCE_POOL_COUNTERS "Activar los contadores del pool aunque haya NDEBUG (Release, sanitizers)" OFF)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(Loom_warnings)
@@ -49,6 +50,10 @@ message(STATUS "SOURCES  = ${SOURCES}")
 
 
 add_library(Loom STATIC ${SOURCES} ${HEADERS})
+
+if(LOOM_FORCE_POOL_COUNTERS)
+  target_compile_definitions(Loom PRIVATE LOOM_POOL_COUNTERS=1)
+endif()
 
 add_library(Loom::Loom ALIAS Loom)
 

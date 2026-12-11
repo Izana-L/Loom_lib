@@ -9,12 +9,21 @@
 #include <cstdint>
 #include <optional>
 #include <algorithm>
+
+#ifndef LOOM_POOL_COUNTERS
+#  ifdef NDEBUG
+#    define LOOM_POOL_COUNTERS 0
+#  else
+#    define LOOM_POOL_COUNTERS 1
+#  endif
+#endif
+
 // ---- File-local helpers ----
 // the xorshift32 generator used to pick
 // the first victim
 namespace
 {
-
+    constexpr bool counters_enabled = LOOM_POOL_COUNTERS != 0;
 	std::uint32_t Next_random(std::uint32_t&_random_state) noexcept
 	{
         _random_state ^= _random_state << 13;
@@ -54,14 +63,45 @@ namespace Loom
         Assert_idle();
         Stop_and_join_workers();
     }
+    bool Thread_Pool::Counters_enabled() noexcept
+    {
+        return counters_enabled;
+    }
+    Pool_counters Thread_Pool::Counters() const noexcept
+    {
+        Pool_counters result{};
+        if constexpr (counters_enabled)
+        {
+            for (const std::unique_ptr<Slot>& slot : slots)
+            {
+                for (std::size_t i = 0; i < pool_counter_count; ++i)
+                {
+                    result.values[i] += slot->counters[i].load(std::memory_order_relaxed);
+                }
+            }
+        }
+        return result;
+    }
+    void Thread_Pool::Count_event(Slot& slot, Pool_counter counter) noexcept
+    {
+        if constexpr (counters_enabled)
+        {
+            assert(&slot == &Self()
+                && "Count_event with another thread's slot: count only in your own");
+            auto& cell = slot.counters[Counter_index(counter)];
+            cell.store( cell.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        }
 
+    }
     // ---- Submitting and helping ----
     void Thread_Pool::Schedule_task(Task *task) noexcept
     {
         assert(task->Counter()->pending.load(std::memory_order_relaxed) > 0);
-        if (!Self().work_deque.Push(task))
+        Slot& self = Self();
+        if (!self.work_deque.Push(task))
         {
-            Execute(task);
+            Count_event(self, Pool_counter::Executed_on_full_deque);
+            Execute(self,task);
             return;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -77,7 +117,7 @@ namespace Loom
         Task* task = self.work_deque.Pop().value_or(nullptr);
         if (!task) task = Find_task_by_stealing(index);
         if (!task) return false;
-        Execute(task);
+        Execute(self,task);
         return true;
     }
     void Thread_Pool::Park_waiter(const Group_counter& group_counter) noexcept
@@ -89,6 +129,7 @@ namespace Loom
         _self.is_waiting.store(true);
         if (group_counter.pending.load() != 0)
         {
+            Count_event(_self, Pool_counter::Waiter_sleeps);
             _self.parker.Park();
             assert(!_self.is_waiting.load()
                 && "Returned from Park with the waiting flag still set: Park consumed a stale notice instead of a claim");
@@ -186,12 +227,12 @@ namespace Loom
         {
             while (std::optional<Task*> own_task = self.work_deque.Pop())
             {
-                 Execute(*own_task);
+                 Execute(self,*own_task);
             }
             Task* task = Search_for_task(worker_index);
             if(!task) return;
             Stop_searching();
-            Execute(task);
+            Execute(self,task);
         }
     }
     Task* Thread_Pool::Search_for_task(unsigned worker_index) noexcept
@@ -218,7 +259,9 @@ namespace Loom
     }
     Task* Thread_Pool::Announce_idle_and_park(unsigned int worker_index) noexcept
     {
+
         assert(worker_index< worker_count && "Announce_idle_and_park called with a non-worker index: only workers park, external slots never do");
+        Slot& self = *slots[worker_index];
         Parker& own_parker = slots[worker_index]->parker;
         const std::uint64_t own_idle_bit = std::uint64_t{1} << worker_index;
         [[maybe_unused]] const std::uint64_t mask_before_announce = idle_worker_mask.fetch_or(own_idle_bit);
@@ -228,6 +271,7 @@ namespace Loom
         Task* stolen_task = Find_task_by_stealing(worker_index);
         if (stolen_task == nullptr)
         {
+            Count_event(self, Pool_counter::Worker_sleeps);
             own_parker.Park();
             assert((stopping.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
                    && "Worker returned from Park with its idle bit still set: Park consumed a stale notice instead of a claim");
@@ -237,10 +281,12 @@ namespace Loom
         const std::uint64_t mask_before_cancel = idle_worker_mask.fetch_and(~own_idle_bit);
         if (mask_before_cancel & own_idle_bit)
         {
+              Count_event(self, Pool_counter::Worker_sleeps_cancelled);
               Start_searching();
         }
         else
         {
+            Count_event(self, Pool_counter::Worker_wakes_while_awake);
             own_parker.Park();
         }
         return stolen_task;
@@ -252,8 +298,12 @@ namespace Loom
         const unsigned last_victim = thief.last_victim;
         if(thief_index != last_victim)
         {
-            Task* _stolen_task = Steal_from(last_victim);
-            if (_stolen_task) return _stolen_task;
+            Task* _stolen_task = Steal_from(thief,last_victim);
+            if (_stolen_task)
+            {
+                Count_event(thief, Pool_counter::Steal_last_victim_hits);
+                return _stolen_task;
+            }
         }
         std::uint32_t _random_state = Next_random(thief.random_state);
         unsigned _slot =  static_cast<uint32_t>((std::uint64_t{_random_state}* slot_count) >> 32);
@@ -261,7 +311,7 @@ namespace Loom
         {
             if (++_slot == slot_count) _slot = 0;
             if (thief_index == _slot || _slot == last_victim) continue;
-            Task* _stolen_task = Steal_from(_slot);
+            Task* _stolen_task = Steal_from(thief,_slot);
             if (_stolen_task)
             {
                  thief.last_victim = _slot;
@@ -270,13 +320,22 @@ namespace Loom
         }
         return nullptr;
     }
-    Task* Thread_Pool::Steal_from(unsigned victim_index) noexcept
+    Task* Thread_Pool::Steal_from(Slot& self, unsigned victim_index) noexcept
 	{
 	    assert(victim_index < slot_count);
 	    while (true)
 		{
             const Task_deque::Steal_result result = slots[victim_index]->work_deque.Steal();
-            if (result.status != Steal_status::Lost_race) return result.value;
+            if (result.status == Steal_status::Stolen)
+            {
+                Count_event(self, Pool_counter::Steal_successes);
+                return result.value;
+            }
+            if (result.status == Steal_status::Empty)
+            {
+                return nullptr;
+            }
+            Count_event(self, Pool_counter::Steal_lost_races);
             detail::Cpu_pause();
 		}
 	}
@@ -292,6 +351,7 @@ namespace Loom
             if (previous & bit)
             {
                 searching_worker_count.fetch_add(1);
+                Count_event(Self(), Pool_counter::Worker_wakes);
                 slots[i]->parker.Unpark();
                 return;
             }
@@ -313,7 +373,7 @@ namespace Loom
        }
     }
     // ---- Task execution ----
-    void Thread_Pool::Execute(Task* task) noexcept
+    void Thread_Pool::Execute(Slot& self,Task* task) noexcept
     {
         assert(task != nullptr && "Run_and_complete called with a null Task");
         Group_counter* group_counter = task->Counter();
@@ -321,13 +381,18 @@ namespace Loom
         ++this_thread_identity.task_depth;
         task->Run();
         --this_thread_identity.task_depth;
+        Count_event(self, Pool_counter::Executed_tasks);
         const unsigned owner = group_counter->owner_index;
         assert(owner < slot_count && "Group counter has an owner index outside this pool");
         if (group_counter->pending.fetch_sub(1) == 1)
         {
             Slot& waiter = *slots[owner];
             if (waiter.is_waiting.load() && waiter.is_waiting.exchange(false))
+            {
+                Count_event(self, Pool_counter::Waiter_wakes);
                 waiter.parker.Unpark();
+            }
+
         }
     }
 
