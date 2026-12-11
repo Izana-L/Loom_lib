@@ -40,6 +40,7 @@ namespace Loom
     Thread_Pool::Thread_Pool(const Pool_Config& config):worker_count(Resolve_worker_count(config.requested_worker_count))
                                                                      ,slot_count(worker_count + config.max_external_threads)
     {
+        assert(slot_count >= 1 && "No slots: ask for at least one worker or one external thread");
         slots.reserve(slot_count);
         for (unsigned index = 0; index < slot_count; ++index)
             slots.push_back(std::make_unique<Slot>(config.min_deque_capacity, index));
@@ -138,14 +139,17 @@ namespace Loom
             _self.parker.Park();
     }
     // ---- Startup and shutdown ----
-    unsigned Thread_Pool::Resolve_worker_count(unsigned requested_worker_count)noexcept
+    unsigned Thread_Pool::Resolve_worker_count(std::optional<unsigned> requested_worker_count)noexcept
     {
+        if (!requested_worker_count.has_value())
+        {
             const unsigned hardware = std::thread::hardware_concurrency();
             const unsigned by_default = hardware > 1 ? hardware - 1 : 1;
-            if (requested_worker_count == 0)
-                return std::min(max_workers, by_default);
-            assert(requested_worker_count <= max_workers);
-            return std::min(requested_worker_count, max_workers);
+            return std::min(max_workers, by_default);
+        }
+        const unsigned requested = *requested_worker_count;
+        assert(requested <= max_workers && "More workers than max_workers (64)");
+        return std::min(requested, max_workers);
     }
     void Thread_Pool::Stop_and_join_workers() noexcept
     {

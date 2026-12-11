@@ -19,7 +19,7 @@ namespace Loom
     class Thread_Pool;
     struct Pool_Config
     {
-        unsigned requested_worker_count = 0;
+        std::optional<unsigned> requested_worker_count = 0;
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
     };
@@ -71,6 +71,7 @@ namespace Loom
             assert(after.values[i] >= before.values[i]&& "Counter went backwards: arguments swapped or snapshots from different pools");
             result.values[i] = after.values[i] - before.values[i];
         }
+        return result;
     }
     namespace detail
     {
@@ -143,7 +144,7 @@ namespace Loom
         // ---- Startup and shutdown ----
         // Helpers for the constructor and the destructor: resolving the worker count,
         // stopping and joining the workers, and the debug checks of the destruction preconditions.
-        static unsigned int Resolve_worker_count(unsigned requested_worker_count)noexcept;
+        static unsigned int Resolve_worker_count(std::optional<unsigned> requested_worker_count)noexcept;
         void Stop_and_join_workers() noexcept;
         void Assert_idle() const noexcept;
 

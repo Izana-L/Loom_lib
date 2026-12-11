@@ -12,20 +12,21 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
+#include <optional>
 
 
 namespace
 {
 	using Loom::Tasks_Group;
+	using Worker_count = std::optional<unsigned>;
+	// Empty means "the pool's default" (cores minus one).
+	constexpr Worker_count default_workers = std::nullopt;
 
-	// 0 workers significa «el valor por defecto del pool» (núcleos menos uno).
-	constexpr unsigned default_workers = 0;
 	constexpr std::int64_t default_capacity = 1024;
 	// Capacidad mínima del deque: casi todo se ejecuta inline dentro de Submit.
 	constexpr std::int64_t tiny_capacity = 2;
 
-	Loom::Pool_Config Config(unsigned workers, std::int64_t capacity = default_capacity)
+	Loom::Pool_Config Config(Worker_count workers, std::int64_t capacity = default_capacity)
 	{
 		Loom::Pool_Config config;
 		config.requested_worker_count = workers;
@@ -83,7 +84,7 @@ namespace
 	// Cada tarea suma uno en su casilla y tras Wait todas valen exactamente 1: ninguna se
 	// pierde ni se ejecuta dos veces. 1000 no es múltiplo del tamaño de bloque (64), así que
 	// se cruzan varios bloques y el último queda a medias.
-	void Test_every_task_runs_once(unsigned workers)
+	void Test_every_task_runs_once(Worker_count workers)
 	{
 		constexpr std::size_t task_count = 1000;
 
@@ -122,7 +123,7 @@ namespace
 	// cada ronda. 37 y 201 son primos entre sí, así que el número recorre todos los valores de
 	// 0 a 200: rondas vacías, bloques a medias y bloques justos (64, 128, 192). Comprueba que
 	// los bloques se reutilizan bien tras cada Wait.
-	void Test_group_reuse(unsigned workers)
+	void Test_group_reuse(Worker_count workers)
 	{
 		constexpr std::size_t round_count = 1000;
 		constexpr std::size_t max_tasks = 200;
@@ -336,7 +337,7 @@ namespace
 		children.Wait();
 	}
 
-	void Test_nested_tree(unsigned workers, std::int64_t capacity)
+	void Test_nested_tree(Worker_count workers, std::int64_t capacity)
 	{
 		constexpr int depth = 10;
 
@@ -360,7 +361,7 @@ int main()
 	Test_named_callable_is_copied();
 	Test_full_deque_runs_inline();
 
-	for (const unsigned workers : {1u, 2u, default_workers})
+	for (const Worker_count workers : {Worker_count{0u}, Worker_count{1u}, Worker_count{2u}, default_workers})
 	{
 		Test_every_task_runs_once(workers);
 		Test_group_reuse(workers);
