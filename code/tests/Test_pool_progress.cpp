@@ -1,0 +1,513 @@
+#include "Check.hpp"
+#include <Loom/Tasks_Group.hpp>
+#include <Loom/Thread_Pool.hpp>
+#include <Loom/Thread_Registration.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+
+// Bloqueo y progreso (B1, B2, B3) y la interfaz de bajo nivel (L1, L2, L3).
+//
+// Aquí un despertar perdido no se ve como falta de paralelismo sino como un cuelgue: en estas
+// pruebas nadie ayuda mientras espera, así que si el pool no despierta a quien toca, la prueba
+// no termina y ctest la da por fallida al pasar su tiempo límite.
+
+namespace
+{
+	using namespace std::chrono_literals;
+	using Loom::Group_counter;
+	using Loom::Pool_counter;
+	using Loom::Task;
+	using Loom::Tasks_Group;
+	using Loom::Thread_Pool;
+	using Loom::Thread_Registration;
+
+	Loom::Pool_Config Config(unsigned workers, unsigned external_threads = 2, std::int64_t capacity = 1024)
+	{
+		Loom::Pool_Config config;
+		config.requested_worker_count = workers;
+		config.max_external_threads = external_threads;
+		config.min_deque_capacity = capacity;
+		return config;
+	}
+
+	// Espera sin ayudar: no llama a nada del pool, solo mira el atómico.
+	template <typename Condition>
+	void Spin_until(Condition condition)
+	{
+		while (!condition()) std::this_thread::yield();
+	}
+
+	// Como Spin_until, pero se rinde tras un tiempo. Devuelve si la condición se cumplió.
+	template <typename Condition>
+	bool Spin_until_or_timeout(Condition condition, std::chrono::milliseconds timeout)
+	{
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		while (!condition())
+		{
+			if (std::chrono::steady_clock::now() > deadline) return false;
+			std::this_thread::yield();
+		}
+		return true;
+	}
+
+	// ---- B1: una tarea bloqueada solo ocupa su hilo ----
+
+	// Con 3 workers, una tarea duerme en una variable de condición y otra espera un mutex que
+	// tiene el hilo principal. Mientras tanto, el resto de tareas terminan en el worker libre.
+	// El hilo principal no ayuda: espera mirando un contador.
+	void Test_blocked_tasks_do_not_stop_others()
+	{
+		constexpr int other_tasks = 200;
+		Thread_Pool pool(Config(3));
+		Thread_Registration registration(pool);
+
+		std::mutex held_mutex;
+		std::mutex condition_mutex;
+		std::condition_variable condition;
+		bool release_sleeper = false;
+		std::atomic<int> blockers_started{0};
+		std::atomic<int> blockers_finished{0};
+		std::atomic<int> others_done{0};
+
+		Tasks_Group group(pool);
+		held_mutex.lock();
+		group.Submit([&] {
+			blockers_started.fetch_add(1);
+			std::unique_lock<std::mutex> lock(condition_mutex);
+			condition.wait(lock, [&release_sleeper] { return release_sleeper; });
+			blockers_finished.fetch_add(1);
+		});
+		group.Submit([&] {
+			blockers_started.fetch_add(1);
+			const std::lock_guard<std::mutex> lock(held_mutex);
+			blockers_finished.fetch_add(1);
+		});
+		// Las dos bloqueadas ocupan dos workers antes de enviar el resto.
+		Spin_until([&] { return blockers_started.load() == 2; });
+
+		for (int task = 0; task < other_tasks; ++task)
+			group.Submit([&others_done] { others_done.fetch_add(1); });
+		Spin_until([&] { return others_done.load() == other_tasks; });
+		CHECK(blockers_finished.load() == 0);
+
+		held_mutex.unlock();
+		{
+			const std::lock_guard<std::mutex> lock(condition_mutex);
+			release_sleeper = true;
+		}
+		condition.notify_one();
+		group.Wait();
+
+		CHECK(blockers_finished.load() == 2);
+		CHECK(others_done.load() == other_tasks);
+	}
+
+	// Una tarea envía una hija a su propio grupo y, sin ayudar, espera a que la hija termine.
+	// Hay otro worker libre, así que la hija se ejecuta allí.
+	void Test_task_waiting_for_queued_task_with_free_worker()
+	{
+		constexpr int rounds = 50;
+		Thread_Pool pool(Config(2));
+		Thread_Registration registration(pool);
+
+		int completed = 0;
+		for (int round = 0; round < rounds; ++round)
+		{
+			std::atomic<bool> parent_done{false};
+			Tasks_Group group(pool);
+			group.Submit([&parent_done] {
+				std::atomic<bool> child_done{false};
+				Tasks_Group child(*Thread_Pool::Pool_of_this_thread());
+				child.Submit([&child_done] { child_done.store(true); });
+				Spin_until([&child_done] { return child_done.load(); });
+				child.Wait();
+				parent_done.store(true);
+			});
+			Spin_until([&parent_done] { return parent_done.load(); });
+			group.Wait();
+			++completed;
+		}
+		CHECK(completed == rounds);
+	}
+
+	// ---- B2: el pool no pierde despertares ----
+
+	// Con 1 worker, enviar una tarea y esperar sin ayudar. La pausa antes de cada envío da al
+	// worker tiempo para aparcar, así que en casi todas las rondas hay que despertarlo. Si el
+	// despertar se pierde, la prueba se cuelga en Spin_until.
+	void Test_single_worker_always_wakes()
+	{
+		constexpr int rounds = 200;
+		Thread_Pool pool(Config(1));
+		Thread_Registration registration(pool);
+		const Loom::Pool_counters before = pool.Counters();
+
+		int ran = 0;
+		for (int round = 0; round < rounds; ++round)
+		{
+			std::this_thread::sleep_for(round % 2 == 0 ? 2ms : 0ms);
+			std::atomic<bool> done{false};
+			Tasks_Group group(pool);
+			group.Submit([&done, &ran] {
+				++ran;
+				done.store(true);
+			});
+			Spin_until([&done] { return done.load(); });
+			group.Wait();
+		}
+		CHECK(ran == rounds);
+
+		// No es una garantía (cuánto gira un worker no está especificado), pero si el worker no
+		// ha aparcado nunca, la prueba no ha probado lo que quería.
+		const Loom::Pool_counters delta = pool.Counters() - before;
+		if (Thread_Pool::Counters_enabled() && delta[Pool_counter::Worker_sleeps] == 0)
+			std::printf("Aviso: el worker no ha llegado a aparcar; la prueba de despertares no ha ejercitado nada\n");
+	}
+
+	// Ráfagas de varias tareas lentas con varios workers aparcados: la cadena de despertares
+	// (cada worker que encuentra trabajo despierta a otro) llega a ejecutarlas todas sin que el
+	// hilo que envía ayude.
+	void Test_bursts_wake_enough_workers()
+	{
+		constexpr int rounds = 30;
+		constexpr int burst = 12;
+		Thread_Pool pool(Config(4));
+		Thread_Registration registration(pool);
+
+		std::atomic<int> done{0};
+		for (int round = 0; round < rounds; ++round)
+		{
+			std::this_thread::sleep_for(2ms);
+			done.store(0);
+			Tasks_Group group(pool);
+			for (int task = 0; task < burst; ++task)
+			{
+				group.Submit([&done] {
+					std::this_thread::sleep_for(100us);
+					done.fetch_add(1);
+				});
+			}
+			Spin_until([&done] { return done.load() == burst; });
+			group.Wait();
+		}
+		CHECK(done.load() == burst);
+	}
+
+	// ---- B3: Wait duerme y lo despierta quien termina la última tarea ----
+
+	// Con 1 worker, el dueño envía una tarea larga, espera (sin ayudar) a que el worker la coja
+	// y llama a Wait. Wait no tiene nada que ejecutar: gira y duerme. La tarea larga no termina
+	// hasta que ve en los contadores que el dueño se ha dormido. Mientras el dueño duerme, otro
+	// hilo registrado envía trabajo a su propio grupo: el dueño no debe ejecutar nada de eso.
+	// Al terminar la tarea larga, el worker despierta al dueño; si no lo hiciera, la prueba se
+	// colgaría en Wait.
+	//
+	// Sin contadores (Release sin LOOM_FORCE_POOL_COUNTERS) no se puede saber cuándo duerme el
+	// dueño: la tarea larga dura un tiempo fijo y solo se comprueba que Wait vuelve.
+	struct Sleep_test_state
+	{
+		Thread_Pool* pool = nullptr;
+		bool can_see_sleep = false;
+		std::uint64_t sleeps_before = 0;
+		std::thread::id owner_thread;
+		std::atomic<bool> long_started{false};
+		std::atomic<bool> owner_asleep{false};
+		std::atomic<bool> others_submitted{false};
+		std::atomic<bool> long_finished{false};
+		std::atomic<int> others_on_owner{0};
+		std::atomic<int> others_done{0};
+		// Lo escribe la tarea larga y el dueño lo lee tras Wait (G2).
+		bool saw_owner_asleep = false;
+	};
+
+	void Run_long_task(Sleep_test_state& state)
+	{
+		state.long_started.store(true);
+		if (state.can_see_sleep)
+		{
+			state.saw_owner_asleep = Spin_until_or_timeout(
+				[&state] { return state.pool->Counters()[Pool_counter::Waiter_sleeps] > state.sleeps_before; },
+				5000ms);
+		}
+		else
+		{
+			std::this_thread::sleep_for(50ms);
+		}
+		state.owner_asleep.store(true);
+		Spin_until([&state] { return state.others_submitted.load(); });
+		// Margen para que, si el dueño ayudara mientras duerme, llegara a coger algo.
+		std::this_thread::sleep_for(20ms);
+		state.long_finished.store(true);
+	}
+
+	void Run_other_thread(Sleep_test_state& state, int other_tasks)
+	{
+		Thread_Registration registration(*state.pool);
+		Spin_until([&state] { return state.owner_asleep.load(); });
+		Tasks_Group other_group(*state.pool);
+		if (state.can_see_sleep)
+		{
+			for (int task = 0; task < other_tasks; ++task)
+			{
+				other_group.Submit([&state] {
+					if (std::this_thread::get_id() == state.owner_thread) state.others_on_owner.fetch_add(1);
+					state.others_done.fetch_add(1);
+				});
+			}
+		}
+		state.others_submitted.store(true);
+		// No ayuda hasta que el dueño ya no está en Wait por culpa de la tarea larga.
+		Spin_until([&state] { return state.long_finished.load(); });
+		other_group.Wait();
+	}
+
+	void Test_wait_sleeps_and_is_woken_by_last_task()
+	{
+		constexpr int other_tasks = 64;
+		Thread_Pool pool(Config(1));
+		Thread_Registration registration(pool);
+
+		Sleep_test_state state;
+		state.pool = &pool;
+		state.can_see_sleep = Thread_Pool::Counters_enabled();
+		state.sleeps_before = pool.Counters()[Pool_counter::Waiter_sleeps];
+		state.owner_thread = std::this_thread::get_id();
+
+		std::thread other(Run_other_thread, std::ref(state), other_tasks);
+		{
+			Tasks_Group group(pool);
+			group.Submit([&state] { Run_long_task(state); });
+			Spin_until([&state] { return state.long_started.load(); });
+			group.Wait();
+		}
+		other.join();
+
+		if (state.can_see_sleep)
+		{
+			CHECK(state.saw_owner_asleep);
+			CHECK(state.others_on_owner.load() == 0);
+			CHECK(state.others_done.load() == other_tasks);
+		}
+		else
+		{
+			std::printf("Aviso: contadores desactivados; B3 solo comprueba que Wait vuelve\n");
+		}
+		CHECK(state.long_finished.load());
+	}
+
+	// ---- L1: Schedule_task ----
+
+	// Con 0 workers, Schedule_task deja la tarea en el deque de quien llama: no se ejecuta
+	// hasta que alguien la saca.
+	void Test_schedule_task_pushes_to_own_deque()
+	{
+		Thread_Pool pool(Config(0, 1));
+		Thread_Registration registration(pool);
+
+		Group_counter counter(pool.Thread_index());
+		int ran = 0;
+		Task task([&ran] { ++ran; }, counter);
+		counter.pending.fetch_add(1);
+		pool.Schedule_task(&task);
+		CHECK(ran == 0);
+		CHECK(counter.pending.load() == 1);
+
+		CHECK(pool.Try_run_one());
+		CHECK(ran == 1);
+		CHECK(counter.pending.load() == 0);
+	}
+
+	// Con el deque lleno, Schedule_task ejecuta la tarea dentro: al volver, ya ha terminado y
+	// el contador ha bajado. Cuándo se llena el deque no está especificado (C3), así que se
+	// envía hasta que ocurra, con un tope holgado.
+	void Test_schedule_task_runs_inline_when_full()
+	{
+		constexpr std::size_t max_tasks = 256;
+		Thread_Pool pool(Config(0, 1, 2));
+		Thread_Registration registration(pool);
+
+		Group_counter counter(pool.Thread_index());
+		std::vector<int> ran(max_tasks, 0);
+		std::vector<std::unique_ptr<Task>> tasks;
+		bool ran_inline = false;
+		for (std::size_t index = 0; index < max_tasks && !ran_inline; ++index)
+		{
+			tasks.push_back(std::make_unique<Task>([&ran, index] { ++ran[index]; }, counter));
+			const int pending_before = counter.pending.fetch_add(1) + 1;
+			pool.Schedule_task(tasks.back().get());
+			if (ran[index] == 1)
+			{
+				ran_inline = true;
+				CHECK(counter.pending.load() == pending_before - 1);
+			}
+		}
+		CHECK(ran_inline);
+
+		while (pool.Try_run_one()) {}
+		CHECK(counter.pending.load() == 0);
+		unsigned wrong = 0;
+		for (std::size_t index = 0; index < tasks.size(); ++index)
+			if (ran[index] != 1) ++wrong;
+		CHECK(wrong == 0);
+	}
+
+	// Tras Schedule_task, si ningún worker busca trabajo, se despierta uno: con 1 worker y sin
+	// ayudar, cada tarea acaba ejecutándose.
+	void Test_schedule_task_wakes_a_worker()
+	{
+		constexpr int rounds = 100;
+		Thread_Pool pool(Config(1, 1));
+		Thread_Registration registration(pool);
+
+		Group_counter counter(pool.Thread_index());
+		int ran = 0;
+		for (int round = 0; round < rounds; ++round)
+		{
+			std::this_thread::sleep_for(round % 2 == 0 ? 1ms : 0ms);
+			Task task([&ran] { ++ran; }, counter);
+			counter.pending.fetch_add(1);
+			pool.Schedule_task(&task);
+			Spin_until([&counter] { return counter.pending.load(std::memory_order_acquire) == 0; });
+		}
+		CHECK(ran == rounds);
+	}
+
+	// ---- L2: Try_run_one ----
+
+	// Dos hilos registrados y 0 workers. El principal deja tres tareas en su deque. El otro
+	// deja una en el suyo: su primer Try_run_one ejecuta la propia, el segundo roba una del
+	// principal y el tercero otra. Cada llamada ejecuta como mucho una tarea.
+	void Test_try_run_one_prefers_own_slot_then_steals()
+	{
+		Thread_Pool pool(Config(0, 2));
+		Thread_Registration registration(pool);
+
+		Group_counter main_counter(pool.Thread_index());
+		std::atomic<int> main_ran{0};
+		Task main_task_1([&main_ran] { main_ran.fetch_add(1); }, main_counter);
+		Task main_task_2([&main_ran] { main_ran.fetch_add(1); }, main_counter);
+		Task main_task_3([&main_ran] { main_ran.fetch_add(1); }, main_counter);
+		for (Task* task : {&main_task_1, &main_task_2, &main_task_3})
+		{
+			main_counter.pending.fetch_add(1);
+			pool.Schedule_task(task);
+		}
+
+		bool first_ran_own = false;
+		int main_ran_after_first = -1;
+		bool second_stole = false;
+		int main_ran_after_second = -1;
+		bool third_stole = false;
+		int main_ran_after_third = -1;
+		std::thread other([&] {
+			Thread_Registration other_registration(pool);
+			Group_counter own_counter(pool.Thread_index());
+			int own_ran = 0;
+			Task own_task([&own_ran] { ++own_ran; }, own_counter);
+			own_counter.pending.fetch_add(1);
+			pool.Schedule_task(&own_task);
+
+			first_ran_own = pool.Try_run_one() && own_ran == 1;
+			main_ran_after_first = main_ran.load();
+			second_stole = pool.Try_run_one();
+			main_ran_after_second = main_ran.load();
+			third_stole = pool.Try_run_one();
+			main_ran_after_third = main_ran.load();
+		});
+		other.join();
+
+		CHECK(first_ran_own);
+		CHECK(main_ran_after_first == 0);
+		CHECK(second_stole);
+		CHECK(main_ran_after_second == 1);
+		CHECK(third_stole);
+		CHECK(main_ran_after_third == 2);
+
+		// Al principal le queda una; después, nada.
+		CHECK(pool.Try_run_one());
+		CHECK(main_ran.load() == 3);
+		CHECK(main_counter.pending.load() == 0);
+		CHECK(!pool.Try_run_one());
+	}
+
+	// Sin tareas en ninguna ranura, Try_run_one devuelve false.
+	void Test_try_run_one_with_nothing_to_do()
+	{
+		for (const unsigned workers : {0u, 2u})
+		{
+			Thread_Pool pool(Config(workers, 1));
+			Thread_Registration registration(pool);
+			CHECK(!pool.Try_run_one());
+		}
+	}
+
+	// ---- L3: Park_waiter ----
+
+	// Con el contador a cero, Park_waiter vuelve enseguida, también varias veces seguidas.
+	void Test_park_waiter_returns_on_zero()
+	{
+		Thread_Pool pool(Config(1, 1));
+		Thread_Registration registration(pool);
+		Group_counter counter(pool.Thread_index());
+		for (int call = 0; call < 5; ++call)
+			pool.Park_waiter(counter);
+		CHECK(counter.pending.load() == 0);
+	}
+
+	// Con tareas pendientes, Park_waiter duerme hasta que el hilo que deja el contador en cero
+	// lo despierta. Puede volver antes de tiempo, así que se llama en bucle, como hace Wait.
+	void Test_park_waiter_is_woken_by_last_task()
+	{
+		constexpr int rounds = 50;
+		Thread_Pool pool(Config(1, 1));
+		Thread_Registration registration(pool);
+
+		Group_counter counter(pool.Thread_index());
+		int ran = 0;
+		for (int round = 0; round < rounds; ++round)
+		{
+			std::atomic<bool> started{false};
+			Task task([&ran, &started] {
+				started.store(true);
+				std::this_thread::sleep_for(1ms);
+				++ran;
+			}, counter);
+			counter.pending.fetch_add(1);
+			pool.Schedule_task(&task);
+			Spin_until([&started] { return started.load(); });
+			while (counter.pending.load(std::memory_order_acquire) != 0)
+				pool.Park_waiter(counter);
+		}
+		CHECK(ran == rounds);
+	}
+}
+
+int main()
+{
+	Test_blocked_tasks_do_not_stop_others();
+	Test_task_waiting_for_queued_task_with_free_worker();
+	Test_single_worker_always_wakes();
+	Test_bursts_wake_enough_workers();
+	Test_wait_sleeps_and_is_woken_by_last_task();
+	Test_schedule_task_pushes_to_own_deque();
+	Test_schedule_task_runs_inline_when_full();
+	Test_schedule_task_wakes_a_worker();
+	Test_try_run_one_prefers_own_slot_then_steals();
+	Test_try_run_one_with_nothing_to_do();
+	Test_park_waiter_returns_on_zero();
+	Test_park_waiter_is_woken_by_last_task();
+
+	return Loom_test::Result("Test_pool_progress");
+}
