@@ -1,16 +1,160 @@
-#include <Loom/Loom.hpp>
-#include <cstdio>
+#include "Bench_backends.hpp"
+#include "Bench_harness.hpp"
+#include "Bench_scenarios.hpp"
 
-// Punto de entrada de Loom_bench. Ahora solo imprime con qué se ha compilado.
-// Aquí va tu arnés de medida y los seis escenarios de la fase 0; puedes repartirlos en
-// más archivos .cpp y .hpp dentro de code/benchmarks: CMake los recoge todos.
+#include <Loom/Thread_Pool.hpp>
+
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+// Punto de entrada de Loom_bench (paso 10 del plan de la fase 2).
+//
+// Mide los seis escenarios de Bench_scenarios.hpp: primero con el backend secuencial, que da
+// el resultado correcto y el tiempo de referencia; después con Loom, una vez por cada número
+// de hilos pedido. Para añadir el ThreadDispatcher, lee Bench_backends.hpp.
+//
+// Medir siempre en Release:
+//   cmake --preset linux-release
+//   cmake --build projects/out/build/linux-release --target Loom_bench_run
+// Con opciones, ejecutando el binario directamente:
+//   projects/out/build/linux-release/Loom_bench --hilos 1,2,4,8 --csv medidas.csv
 //
 // LOOM_BENCH_COMPILER y LOOM_BENCH_BUILD_TYPE los define CMakeLists.txt.
 
-int main()
+namespace
 {
-	std::printf("Loom %s\n", Loom::Version());
-	std::printf("Compilador:    %s\n", LOOM_BENCH_COMPILER);
-	std::printf("Configuracion: %s\n", LOOM_BENCH_BUILD_TYPE);
-	return 0;
+	template <typename Backend>
+	concept Has_counters = requires(const Backend& backend) {
+		{ backend.Counters() } -> std::same_as<Loom::Pool_counters>;
+	};
+
+	// Proporciones de los contadores durante las repeticiones medidas.
+	Bench::Counter_summary Summarize_counters(const Loom::Pool_counters& delta, unsigned repetitions)
+	{
+		using Loom::Pool_counter;
+		const auto value = [&delta](Pool_counter counter) { return static_cast<double>(delta[counter]); };
+		const double executed = value(Pool_counter::Executed_tasks);
+		const double steals = value(Pool_counter::Steal_successes);
+		const double runs = static_cast<double>(repetitions);
+
+		Bench::Counter_summary summary;
+		summary.stolen_percent = executed > 0 ? 100.0 * steals / executed : 0.0;
+		summary.lost_races_per_steal = steals > 0 ? value(Pool_counter::Steal_lost_races) / steals : 0.0;
+		summary.inline_percent = executed > 0 ? 100.0 * value(Pool_counter::Executed_on_full_deque) / executed : 0.0;
+		summary.worker_sleeps_per_run = value(Pool_counter::Worker_sleeps) / runs;
+		summary.worker_wakes_per_run = value(Pool_counter::Worker_wakes) / runs;
+		summary.waiter_sleeps_per_run = value(Pool_counter::Waiter_sleeps) / runs;
+		return summary;
+	}
+
+	// Mide un escenario con un backend: calentamiento, repeticiones, suma y contadores.
+	template <typename Backend>
+	class Measurer
+	{
+	public:
+		Measurer(Backend& _backend, unsigned _threads, bool _is_reference, const Bench::Options& _options,
+				 Bench::Report& _report)
+			: backend(_backend), threads(_threads), is_reference(_is_reference), options(_options), report(_report)
+		{
+		}
+
+		template <typename Run>
+		void operator()(const char* name, const char* /*description*/, std::size_t tasks_per_run, Run&& run)
+		{
+			if (!options.filter.empty() && std::string_view(name).find(options.filter) == std::string_view::npos)
+				return;
+
+			Bench::Stopwatch watch;
+			for (unsigned warmup = 0; warmup < options.warmup; ++warmup)
+			{
+				watch.Start();
+				static_cast<void>(run(watch));
+				watch.Stop();
+			}
+
+			Bench::Row row;
+			row.scenario = name;
+			row.backend = Backend::Name();
+			row.threads = threads;
+			row.tasks_per_run = tasks_per_run;
+			row.is_reference = is_reference;
+
+			Loom::Pool_counters before{};
+			if constexpr (Has_counters<Backend>) before = backend.Counters();
+
+			for (unsigned repetition = 0; repetition < options.repetitions; ++repetition)
+			{
+				watch.Start();
+				const std::uint64_t checksum = run(watch);
+				watch.Stop();
+				row.run_ms.push_back(watch.Elapsed_ms());
+				if (repetition == 0) row.checksum = checksum;
+				else if (checksum != row.checksum)
+					report.Fail(row.scenario + " con " + row.backend + ": el resultado cambia entre repeticiones");
+			}
+
+			if constexpr (Has_counters<Backend>)
+			{
+				if (Loom::Thread_Pool::Counters_enabled())
+					row.counters = Summarize_counters(backend.Counters() - before, options.repetitions);
+			}
+			report.Add(std::move(row));
+		}
+
+	private:
+		Backend& backend;
+		const unsigned threads;
+		const bool is_reference;
+		const Bench::Options& options;
+		Bench::Report& report;
+	};
+
+	template <typename Backend>
+	void Run_backend(unsigned threads, bool is_reference, const Bench::Options& options, Bench::Report& report)
+	{
+		Backend backend(threads, options.deque_capacity);
+		Measurer<Backend> measure(backend, threads, is_reference, options, report);
+		Bench::Run_all_scenarios(backend, measure);
+	}
+
+	// Para --lista: recorre los escenarios sin ejecutarlos.
+	struct Lister
+	{
+		template <typename Run>
+		void operator()(const char* name, const char* description, std::size_t tasks_per_run, Run&&) const
+		{
+			std::printf("  %-14s %8zu tareas  %s\n", name, tasks_per_run, description);
+		}
+	};
+}
+
+int main(int argc, char** argv)
+{
+	int exit_code = 0;
+	const std::optional<Bench::Options> options = Bench::Parse_options(argc, argv, exit_code);
+	if (!options) return exit_code;
+
+	if (options->list_only)
+	{
+		Bench::Sequential_backend backend(1, options->deque_capacity);
+		Lister lister;
+		std::printf("Escenarios:\n");
+		Bench::Run_all_scenarios(backend, lister);
+		return 0;
+	}
+
+	Bench::Report report(*options);
+	report.Print_header();
+
+	Run_backend<Bench::Sequential_backend>(1, true, *options, report);
+	for (const unsigned threads : options->thread_counts)
+		Run_backend<Bench::Loom_backend>(threads, false, *options, report);
+
+	return report.Finish();
 }
