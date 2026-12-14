@@ -30,6 +30,11 @@ CMakeUserPresets.json
 *.pdb
 *.ilk
 
+# Resultados de medidas: se quedan en cada máquina, nunca en el repo
+/resultados/
+/medidas*.csv
+perf.data*
+
 # Sistema
 Thumbs.db
 .DS_Store
