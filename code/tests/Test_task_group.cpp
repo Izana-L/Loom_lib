@@ -60,6 +60,7 @@ namespace
 	static_assert(std::is_nothrow_destructible_v<Tasks_Group>);
 	static_assert(noexcept(std::declval<Tasks_Group&>().Wait()));
 	static_assert(noexcept(std::declval<Tasks_Group&>().Submit([] {})));
+	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_without_waking([] {})));
 	using Empty_body = decltype([](std::size_t) {});
 	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_for_each(std::size_t{1}, std::declval<const Empty_body&>())));
 	// Un cuerpo con nombre se acepta; un temporal o un std::move no compilan.
@@ -542,6 +543,36 @@ namespace
 		CHECK(All_equal(slots, 0, task_count, 1));
 	}
 
+	// ---- Submit_without_waking ----
+
+	// Con 0 workers nadie roba y el deque de capacidad 2 se llena con las dos primeras tareas.
+	// Mientras caben, Submit_without_waking devuelve true y no ejecuta nada. La tercera no
+	// cabe: devuelve false y ya se ha ejecutado dentro, en el hilo que envía. Wait ejecuta el
+	// resto, y cada tarea corre una sola vez.
+	void Test_without_waking_full_deque()
+	{
+		Loom::Thread_Pool pool(Config(0u, tiny_capacity));
+		Loom::Thread_Registration registration(pool);
+
+		int runs[3] = {0, 0, 0};
+		Tasks_Group group(pool);
+		const bool first_queued = group.Submit_without_waking([&runs] { ++runs[0]; });
+		const bool second_queued = group.Submit_without_waking([&runs] { ++runs[1]; });
+		const int ran_while_queuing = runs[0] + runs[1];
+		const bool third_queued = group.Submit_without_waking([&runs] { ++runs[2]; });
+		const int third_ran_inside = runs[2];
+		group.Wait();
+
+		CHECK(first_queued);
+		CHECK(second_queued);
+		CHECK(ran_while_queuing == 0);
+		CHECK(!third_queued);
+		CHECK(third_ran_inside == 1);
+		CHECK(runs[0] == 1);
+		CHECK(runs[1] == 1);
+		CHECK(runs[2] == 1);
+	}
+
 	// W + 1 tareas que se esperan unas a otras: cada una apunta su hilo, avisa de que ha
 	// empezado y no acaba hasta que han empezado todas. Solo terminan si los W workers y el
 	// hilo que espera ejecutan una cada uno a la vez, así que si Submit_for_each dejara
@@ -591,6 +622,7 @@ int main()
 	Test_for_each_body_is_not_copied();
 	Test_for_each_no_workers();
 	Test_for_each_full_deque_runs_inline();
+	Test_without_waking_full_deque();
 
 	for (const Worker_count workers : {Worker_count{0u}, Worker_count{1u}, Worker_count{2u}, default_workers})
 	{

@@ -49,6 +49,14 @@ public:
 		pool.Schedule_task(task);
 	}
 
+	template <typename F> [[nodiscard]] bool Submit_without_waking(F&& function) noexcept
+	{
+	    Assert_owner_thread();
+		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter) ;
+		++task_count;
+		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
+		return pool.Push_task(task);
+	}
 	template <typename Body>
 	void Submit_for_each(std::size_t count, const Body&& body) = delete;
 	template <typename Body>

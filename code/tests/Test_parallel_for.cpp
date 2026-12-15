@@ -301,6 +301,63 @@ namespace
 
 		CHECK(rounds_with_shared_thread == 0);
 	}
+	// ---- Despertar ----
+
+	// La llamada de arriba despierta de golpe a los workers dormidos que va a necesitar,
+	// min(hojas - 1, workers), antes de que el hilo que llama ejecute su primer índice. Las
+	// hojas se estiman como el redondeo hacia arriba de (end - begin) / grain.
+	//
+	// Cada caso usa un pool nuevo y espera, sin plazos, a que se hayan dormido todos sus
+	// workers. Hasta entonces nadie ha enviado nada, así que cada worker se duerme una sola vez
+	// y nadie lo ha despertado. begin lo ejecuta siempre el hilo que llama: es la hoja en la que
+	// acaba su bajada por la izquierda. Los workers también pueden despertar a otros por su
+	// cuenta, así que se comprueba que hay al menos los esperados.
+	//
+	// Necesita los contadores: sin ellos no comprueba nada.
+	void Test_wakes_sleepers_before_first_index()
+	{
+		if (!Thread_Pool::Counters_enabled()) return;
+
+		constexpr unsigned workers = 3;
+		struct Wake_case
+		{
+			std::size_t count;
+			std::size_t grain;
+			std::uint64_t expected_wakes;
+		};
+		constexpr Wake_case cases[] = {
+			{64, 1, 3},  // 64 hojas: los 3 workers
+			{3, 1, 2},   // 3 hojas: 2
+			{10, 4, 2},  // 10 / 4 hacia arriba, 3 hojas: 2
+			{2, 1, 1},   // 2 hojas: 1
+		};
+
+		unsigned not_on_caller = 0;
+		unsigned too_few_wakes = 0;
+		for (const Wake_case& wake_case : cases)
+		{
+			Thread_Pool pool(Config(workers));
+			Thread_Registration registration(pool);
+			while (pool.Counters()[Pool_counter::Worker_sleeps] < workers) std::this_thread::yield();
+
+			const Loom::Pool_counters before = pool.Counters();
+			const std::thread::id main_thread = std::this_thread::get_id();
+			bool first_index_on_caller = false;
+			std::uint64_t wakes_at_first_index = 0;
+			Loom::Parallel_for(pool, 0, wake_case.count, wake_case.grain,
+				[&pool, &before, &first_index_on_caller, &wakes_at_first_index, main_thread](std::size_t index) {
+					if (index != 0) return;
+					first_index_on_caller = std::this_thread::get_id() == main_thread;
+					wakes_at_first_index = (pool.Counters() - before)[Pool_counter::Worker_wakes];
+				});
+
+			if (!first_index_on_caller) ++not_on_caller;
+			if (wakes_at_first_index < wake_case.expected_wakes) ++too_few_wakes;
+		}
+
+		CHECK(not_on_caller == 0);
+		CHECK(too_few_wakes == 0);
+	}
 }
 
 int main()
@@ -322,6 +379,7 @@ int main()
 	}
 	for (const unsigned workers : {1u, 2u, 3u})
 		Test_every_thread_takes_part(workers);
+	Test_wakes_sleepers_before_first_index();
 
 	return Loom_test::Result("Test_parallel_for");
 }
