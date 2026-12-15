@@ -77,6 +77,8 @@ namespace
 	static_assert(std::is_nothrow_constructible_v<Thread_Registration, Thread_Pool&>);
 	static_assert(std::is_nothrow_destructible_v<Thread_Registration>);
 	static_assert(noexcept(std::declval<Thread_Pool&>().Schedule_task(std::declval<Loom::Task*>())));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Push_task(std::declval<Loom::Task*>())));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Wake_for_tasks(1u)));
 	static_assert(noexcept(std::declval<Thread_Pool&>().Try_run_one()));
 	static_assert(noexcept(std::declval<Thread_Pool&>().Park_waiter(std::declval<const Loom::Group_counter&>())));
 	static_assert(noexcept(std::declval<const Thread_Pool&>().Thread_index()));

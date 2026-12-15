@@ -48,6 +48,9 @@ public:
 		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
 		pool.Schedule_task(task);
 	}
+
+	template <typename Body>
+	void Submit_for_each(std::size_t count, const Body&& body) = delete;
 	template <typename Body>
 	void Submit_for_each(std::size_t count, const Body& body) noexcept
 	{
