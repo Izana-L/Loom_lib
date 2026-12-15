@@ -27,6 +27,10 @@ CONJUNTOS = [
 SIN_TECHO = {"vacias"}
 
 VARIACION_ALTA = 10.0   # % entre rondas a partir del que no hay que fiarse
+
+# Backend del pool con el que se comparan los demás (sección 2d). Las carpetas anteriores a
+# --backend solo tienen este.
+BASE = "loom"
 DISPERSION_ALTA = 25.0  # % (máx − mín) / mediana dentro de una medida
 
 
@@ -66,8 +70,17 @@ def secuenciales(filas):
     return {f["escenario"]: numero(f["mediana_ms"]) for f in filas if f.get("backend") == "secuencial"}
 
 
-def del_pool(filas):
-    return [f for f in filas if f.get("backend") == "loom"]
+def del_pool(filas, backend):
+    return [f for f in filas if f.get("backend") == backend]
+
+
+def backends_en(filas):
+    return {f["backend"] for f in filas if f.get("backend") and f["backend"] != "secuencial"}
+
+
+def ordenar_backends(nombres):
+    """BASE primero y después el resto por nombre."""
+    return sorted(nombres, key=lambda b: (b != BASE, b))
 
 
 # ---- Formato ----
@@ -110,6 +123,26 @@ class Analisis:
         self.avisos = []
         self.capacidad = self.leer_capacidad()
         self.rondas = self.leer_rondas()
+        self.backends = self.detectar_backends()
+        self.varios = len(self.backends) > 1
+
+    def detectar_backends(self):
+        """Backends del pool que hay en la carpeta: en los CSV y en las subcarpetas de perfstat
+        y latencia (una por backend). Sin ninguno, BASE."""
+        nombres = set()
+        for ruta in self.carpeta.rglob("*.csv"):
+            filas = leer_banco(ruta)
+            if filas:
+                nombres |= backends_en(filas)
+        for fase in ("perfstat", "latencia"):
+            d = self.carpeta / fase
+            if d.is_dir():
+                nombres |= {sub.name for sub in d.iterdir() if sub.is_dir()}
+        return ordenar_backends(nombres or {BASE})
+
+    def sufijo(self, backend):
+        """« · backend» en títulos y avisos, solo si hay más de un backend."""
+        return f" · {backend}" if self.varios else ""
 
     # -- Capacidad --
 
@@ -201,18 +234,18 @@ class Analisis:
                 rondas.append(filas)
         return rondas
 
-    def agrupar(self, conjunto_de_filas):
-        """{(escenario, hilos): [filas del pool]} y {escenario: [ms secuencial]} de varias ejecuciones."""
+    def agrupar(self, conjunto_de_filas, backend):
+        """{(escenario, hilos): [filas del backend]} y {escenario: [ms secuencial]} de varias ejecuciones."""
         pool, secuencial = {}, {}
         for filas in conjunto_de_filas:
-            for f in del_pool(filas):
+            for f in del_pool(filas, backend):
                 pool.setdefault((f["escenario"], int(f["hilos"])), []).append(f)
             for escenario, ms in secuenciales(filas).items():
                 secuencial.setdefault(escenario, []).append(ms)
         return pool, secuencial
 
-    def tabla_aceleracion(self, fase, conjunto_de_filas, comparar_con=None):
-        pool, secuencial = self.agrupar(conjunto_de_filas)
+    def tabla_aceleracion(self, fase, conjunto_de_filas, backend, comparar_con=None):
+        pool, secuencial = self.agrupar(conjunto_de_filas, backend)
         if not pool:
             return None
         hilos = sorted({h for _, h in pool})
@@ -240,11 +273,11 @@ class Analisis:
                     else:
                         fila.append(f"{aceleracion:.2f}")
             filas.append(fila)
-        self.revisar_dispersion(fase, pool)
+        self.revisar_dispersion(fase, backend, pool)
         return tabla(["escenario", "sec. ms"] + [f"{h} h" for h in hilos], filas)
 
-    def aceleraciones_reales(self):
-        pool, _ = self.agrupar(self.rondas)
+    def aceleraciones_reales(self, backend):
+        pool, _ = self.agrupar(self.rondas, backend)
         resultado = {}
         for clave, filas in pool.items():
             medidas = [m for m in (numero(f["aceleracion"]) for f in filas) if m is not None]
@@ -252,7 +285,7 @@ class Analisis:
                 resultado[clave] = statistics.median(medidas)
         return resultado
 
-    def revisar_dispersion(self, fase, pool):
+    def revisar_dispersion(self, fase, backend, pool):
         peores = []
         for (escenario, h), filas in pool.items():
             for f in filas:
@@ -264,13 +297,16 @@ class Analisis:
         if peores:
             peores.sort(reverse=True)
             lista = ", ".join(f"{e} con {h} h ({d:.0f} %)" for d, e, h in peores[:5])
-            self.avisos.append(f"Fase {fase}: {len(peores)} medidas con dispersión interna > {DISPERSION_ALTA:.0f} %. "
+            self.avisos.append(f"Fase {fase}{self.sufijo(backend)}: {len(peores)} medidas con dispersión interna "
+                               f"> {DISPERSION_ALTA:.0f} %. "
                                f"Las peores: {lista}.")
 
-    def tabla_variacion(self):
+    def tabla_variacion(self, backend):
         if len(self.rondas) < 2:
             return None
-        pool, _ = self.agrupar(self.rondas)
+        pool, _ = self.agrupar(self.rondas, backend)
+        if not pool:
+            return None
         hilos = sorted({h for _, h in pool})
         filas, altas = [], 0
         for escenario in ordenar_escenarios({e for e, _ in pool}):
@@ -289,12 +325,15 @@ class Analisis:
                     fila.append(f"{variacion:.0f}")
             filas.append(fila)
         if altas:
-            self.avisos.append(f"Fase real: {altas} combinaciones varían más de un {VARIACION_ALTA:.0f} % entre rondas "
+            self.avisos.append(f"Fase real{self.sufijo(backend)}: {altas} combinaciones varían más de un "
+                               f"{VARIACION_ALTA:.0f} % entre rondas "
                                "(en negrita en su tabla). Esas no permiten comparar cambios pequeños.")
         return tabla(["escenario"] + [f"{h} h" for h in hilos], filas)
 
-    def tabla_coste_por_tarea(self):
-        pool, _ = self.agrupar(self.rondas)
+    def tabla_coste_por_tarea(self, backend):
+        pool, _ = self.agrupar(self.rondas, backend)
+        if not pool:
+            return None
         hilos = sorted({h for _, h in pool})
         filas = []
         for escenario in ("vacias", "trozos_128"):
@@ -303,6 +342,22 @@ class Analisis:
                 valores = [numero(f["ns_por_tarea"]) for f in pool.get((escenario, h), [])]
                 valores = [v for v in valores if v is not None]
                 fila.append(f"{statistics.median(valores):.0f}" if valores else "–")
+            filas.append(fila)
+        return tabla(["escenario"] + [f"{h} h" for h in hilos], filas)
+
+    def tabla_comparacion(self, otro):
+        """Cuánto cambia la aceleración de otro frente a BASE en la fase real, con los mismos hilos."""
+        base, nuevo = self.aceleraciones_reales(BASE), self.aceleraciones_reales(otro)
+        claves = set(base) & set(nuevo)
+        if not claves:
+            return None
+        hilos = sorted({h for _, h in claves})
+        filas = []
+        for escenario in ordenar_escenarios({e for e, _ in claves}):
+            fila = [escenario]
+            for h in hilos:
+                a, b = base.get((escenario, h)), nuevo.get((escenario, h))
+                fila.append(f"{100 * (b / a - 1):+.0f} %" if a and b else "–")
             filas.append(fila)
         return tabla(["escenario"] + [f"{h} h" for h in hilos], filas)
 
@@ -331,13 +386,12 @@ class Analisis:
             filas.append(fila)
         return tabla(cabecera, filas)
 
-    def tabla_contadores(self):
+    def tabla_contadores(self, backend):
         filas_csv = leer_banco(self.carpeta / "contadores.csv")
         if not filas_csv:
             return None
-        pool = [f for f in del_pool(filas_csv) if f.get("robadas_pct")]
+        pool = [f for f in del_pool(filas_csv, backend) if f.get("robadas_pct")]
         if not pool:
-            self.avisos.append("contadores.csv no tiene contadores: ¿el binario se compiló sin ellos?")
             return None
         columnas = [
             ("robadas_pct", "robadas %", "{:.1f}"),
@@ -358,15 +412,23 @@ class Analisis:
             filas.append(fila)
         return tabla(["escenario", "hilos"] + [texto for _, texto, _ in columnas], filas)
 
-    def tabla_perfstat(self):
-        d = self.carpeta / "perfstat"
+    def rutas_perf(self, fase, backend):
+        """{(escenario, hilos): .txt} de perfstat o latencia para un backend. Cada backend tiene su
+        subcarpeta; en las carpetas anteriores a --backend los .txt están sueltos y son de BASE."""
+        d = self.carpeta / fase
         if not d.is_dir():
-            return None
-        datos = {}
-        for ruta in d.glob("*.txt"):
+            return {}
+        rutas = {}
+        sueltos = list(d.glob("*.txt")) if backend == BASE else []
+        for ruta in sueltos + list((d / backend).glob("*.txt")):
             coincidencia = re.match(r"(.+)_h(\d+)$", ruta.stem)
-            if not coincidencia:
-                continue
+            if coincidencia:
+                rutas[(coincidencia.group(1), int(coincidencia.group(2)))] = ruta
+        return rutas
+
+    def tabla_perfstat(self, backend):
+        datos = {}
+        for clave, ruta in self.rutas_perf("perfstat", backend).items():
             valores = {}
             for linea in ruta.read_text(encoding="utf-8", errors="replace").splitlines():
                 partes = linea.split(",")
@@ -384,7 +446,7 @@ class Analisis:
                     valores[evento] = valor
             tiempo = ruta.with_suffix(".tiempo")
             valores["tiempo"] = numero(tiempo.read_text().strip()) if tiempo.exists() else None
-            datos[(coincidencia.group(1), int(coincidencia.group(2)))] = valores
+            datos[clave] = valores
         if not datos:
             return None
         hay_lentos = any("ciclos_lentos" in v for v in datos.values())
@@ -417,10 +479,7 @@ class Analisis:
             filas.append(fila)
         return tabla(cabecera, filas)
 
-    def tabla_latencia(self):
-        d = self.carpeta / "latencia"
-        if not d.is_dir():
-            return None
+    def tabla_latencia(self, backend):
         # Dos formatos de `perf sched latency`:
         #   antiguo:  Loom_bench:1234 |  12.3 ms |  100 | avg:  0.004 ms | max:  0.094 ms | max at: ...
         #   perf 6+:  Loom_bench:(16) | 810.2 ms |  563 |      7.741 us  |    273.184 us  |  589.25 s | ...
@@ -431,12 +490,9 @@ class Analisis:
         a_us = {"ns": 1e-3, "us": 1.0, "µs": 1.0, "ms": 1e3, "s": 1e6}
         filas = []
         orden = {e: i for i, e in enumerate(ESCENARIOS)}
-        rutas = []
-        for ruta in d.glob("*.txt"):
-            coincidencia = re.match(r"(.+)_h(\d+)$", ruta.stem)
-            if coincidencia:
-                rutas.append((orden.get(coincidencia.group(1), 99), int(coincidencia.group(2)), coincidencia.group(1), ruta))
-        for _, h, escenario, ruta in sorted(rutas):
+        rutas = sorted((orden.get(escenario, 99), h, escenario, ruta)
+                       for (escenario, h), ruta in self.rutas_perf("latencia", backend).items())
+        for _, h, escenario, ruta in rutas:
             veces, suma_us, maximo_us = 0, 0.0, 0.0
             for linea in ruta.read_text(encoding="utf-8", errors="replace").splitlines():
                 coincidencia = patron.match(linea)
@@ -479,8 +535,20 @@ class Analisis:
             "esperar). `vacias` no tiene techo: no hace trabajo.",
             "",
         ]
+        if self.varios:
+            partes += [
+                f"**Backends del pool:** {', '.join(f'`{b}`' for b in self.backends)}. Cada tabla del pool sale "
+                f"una vez por backend (el nombre va al final del título) y la sección 2d compara cada uno con "
+                f"`{BASE}`.",
+                "",
+            ]
 
         secciones = []
+
+        def por_backend(titulo_seccion, texto, hacer):
+            """Una sección por backend; las que salen vacías no se escriben."""
+            for backend in self.backends:
+                secciones.append((titulo_seccion + self.sufijo(backend), texto, hacer(backend)))
 
         if self.capacidad:
             secciones.append((
@@ -494,26 +562,33 @@ class Analisis:
             ))
 
         if self.rondas:
-            secciones.append((
+            por_backend(
                 "2. Escalado real (sin restricciones)",
                 "Como lo usaría el juego: el sistema decide dónde va cada hilo. Mediana de las rondas. "
                 "El techo supone que Linux llena primero los núcleos rápidos, luego los lentos y por "
                 "último los segundos hilos (SMT); es una aproximación.",
-                self.tabla_aceleracion("real", self.rondas),
-            ))
-            variacion = self.tabla_variacion()
-            if variacion:
-                secciones.append((
-                    "2b. Variación entre rondas (%)",
-                    f"(máx − mín) ÷ mediana del tiempo entre rondas. Por encima del {VARIACION_ALTA:.0f} % "
-                    "(en negrita) no te fíes de esa celda para comparar cambios.",
-                    variacion,
-                ))
-            secciones.append((
+                lambda b: self.tabla_aceleracion("real", self.rondas, b),
+            )
+            por_backend(
+                "2b. Variación entre rondas (%)",
+                f"(máx − mín) ÷ mediana del tiempo entre rondas. Por encima del {VARIACION_ALTA:.0f} % "
+                "(en negrita) no te fíes de esa celda para comparar cambios.",
+                self.tabla_variacion,
+            )
+            por_backend(
                 "2c. Coste por tarea (ns)",
                 "Tiempo por tarea cuando las tareas casi no hacen nada: es el coste del pool.",
-                self.tabla_coste_por_tarea(),
-            ))
+                self.tabla_coste_por_tarea,
+            )
+            for otro in self.backends:
+                if otro != BASE:
+                    secciones.append((
+                        f"2d. {otro} frente a {BASE} (fase real)",
+                        f"Cuánto cambia la aceleración de `{otro}` frente a la de `{BASE}` con los mismos hilos "
+                        f"(mediana de las rondas). Positivo: `{otro}` es más rápido. Un cambio más pequeño que "
+                        "la variación entre rondas (2b) puede ser ruido.",
+                        self.tabla_comparacion(otro),
+                    ))
 
         for fase, titulo_fase, texto in [
             ("homogeneo", "3. Un hilo por núcleo rápido (fase homogeneo)",
@@ -527,46 +602,43 @@ class Analisis:
         ]:
             filas = leer_banco(self.carpeta / f"{fase}.csv")
             if filas:
-                secciones.append((titulo_fase, texto, self.tabla_aceleracion(fase, [filas])))
+                por_backend(titulo_fase, texto, lambda b, fase=fase, filas=filas: self.tabla_aceleracion(fase, [filas], b))
 
-        contadores = self.tabla_contadores()
-        if contadores:
-            secciones.append((
-                "7. Contadores del pool (fase contadores)",
-                "Compilación con contadores, sin restricciones. *Aparcados/despertados por ejecución*: si se "
-                "acercan al número de Fork_join por ejecución multiplicado por los workers, los workers se "
-                "duermen entre un grupo de tareas y el siguiente.",
-                contadores,
-            ))
+        contadores = {b: self.tabla_contadores(b) for b in self.backends}
+        if leer_banco(self.carpeta / "contadores.csv") and not any(contadores.values()):
+            self.avisos.append("contadores.csv no tiene contadores: ¿el binario se compiló sin ellos?")
+        por_backend(
+            "7. Contadores del pool (fase contadores)",
+            "Compilación con contadores, sin restricciones. *Aparcados/despertados por ejecución*: si se "
+            "acercan al número de Fork_join por ejecución multiplicado por los workers, los workers se "
+            "duermen entre un grupo de tareas y el siguiente.",
+            contadores.get,
+        )
 
-        perfstat = self.tabla_perfstat()
-        if perfstat:
-            secciones.append((
-                "8. CPU consumida (fase perfstat)",
-                "perf stat de una ejecución completa de Loom_bench con un escenario, que incluye la pasada "
-                "secuencial. *CPU extra* = CPU con esos hilos − CPU con 1 hilo: lo que cuesta repartir, "
-                "girar en vacío y dormir/despertar. *CPUs ocupadas* = CPU ÷ tiempo real.",
-                perfstat,
-            ))
+        por_backend(
+            "8. CPU consumida (fase perfstat)",
+            "perf stat de una ejecución completa de Loom_bench con un escenario y un backend, que incluye la "
+            "pasada secuencial. *CPU extra* = CPU con esos hilos − CPU con 1 hilo del mismo backend: lo que "
+            "cuesta repartir, girar en vacío y dormir/despertar. *CPUs ocupadas* = CPU ÷ tiempo real.",
+            self.tabla_perfstat,
+        )
 
-        latencia = self.tabla_latencia()
-        if latencia:
-            secciones.append((
-                "9. Latencia al despertar (fase latencia)",
-                "perf sched: retraso entre que un hilo de Loom_bench pasa a estar listo y empieza a ejecutarse, "
-                "sumando todos los hilos. Compáralo con lo que dura el trabajo de cada hilo en un sistema de "
-                "frames (unos 320 µs ÷ hilos).",
-                latencia,
-            ))
+        por_backend(
+            "9. Latencia al despertar (fase latencia)",
+            "perf sched: retraso entre que un hilo de Loom_bench pasa a estar listo y empieza a ejecutarse, "
+            "sumando todos los hilos. Compáralo con lo que dura el trabajo de cada hilo en un sistema de "
+            "frames (unos 320 µs ÷ hilos).",
+            self.tabla_latencia,
+        )
 
         carga = leer_banco(self.carpeta / "carga.csv")
         if carga:
-            secciones.append((
+            por_backend(
                 "10. Con carga externa (fase carga)",
                 "stress-ng ocupando un cuarto de las CPUs. Entre paréntesis, la aceleración comparada con la "
                 "de la fase real con los mismos hilos. Con más hilos que CPUs, un pool que gira en vacío se hunde.",
-                self.tabla_aceleracion("carga", [carga], comparar_con=self.aceleraciones_reales() or None),
-            ))
+                lambda b: self.tabla_aceleracion("carga", [carga], b, comparar_con=self.aceleraciones_reales(b) or None),
+            )
 
         for titulo_seccion, texto, contenido in secciones:
             if contenido:

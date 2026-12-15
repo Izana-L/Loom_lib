@@ -4,6 +4,8 @@
 
 #include <Loom/Thread_Pool.hpp>
 
+#include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -123,6 +125,27 @@ namespace
 		Bench::Run_all_scenarios(backend, measure);
 	}
 
+	// Backends del pool que se pueden pedir con --backend, en el orden en que se miden. La
+	// referencia secuencial no está: se mide siempre, porque da el resultado correcto y el
+	// tiempo con el que se calcula la aceleración. Al añadir un backend, añádelo aquí y en main.
+	std::array<std::string_view, 2> Pool_backends()
+	{
+		return {Bench::Loom_backend::Name(), Bench::Loom_split_backend::Name()};
+	}
+
+	bool Is_pool_backend(std::string_view name)
+	{
+		const auto names = Pool_backends();
+		return std::find(names.begin(), names.end(), name) != names.end();
+	}
+
+	// Sin --backend se miden todos.
+	bool Wants_backend(const Bench::Options& options, std::string_view name)
+	{
+		return options.backends.empty()
+			|| std::find(options.backends.begin(), options.backends.end(), name) != options.backends.end();
+	}
+
 	// Para --lista: recorre los escenarios sin ejecutarlos.
 	struct Lister
 	{
@@ -146,19 +169,37 @@ int main(int argc, char** argv)
 		Lister lister;
 		std::printf("Escenarios:\n");
 		Bench::Run_all_scenarios(backend, lister);
+		std::printf("Backends del pool (--backend):\n");
+		for (const std::string_view name : Pool_backends())
+			std::printf("  %.*s\n", static_cast<int>(name.size()), name.data());
 		return 0;
+	}
+
+	for (const std::string& name : options->backends)
+	{
+		if (!Is_pool_backend(name))
+		{
+			std::fprintf(stderr, "Backend desconocido: %s. Los que hay:", name.c_str());
+			for (const std::string_view known : Pool_backends())
+				std::fprintf(stderr, " %.*s", static_cast<int>(known.size()), known.data());
+			std::fprintf(stderr, "\n");
+			return 2;
+		}
 	}
 
 	Bench::Report report(*options);
 	report.Print_header();
 
+	// Con varios backends se alternan para cada número de hilos: así los dos se miden en las
+	// mismas condiciones (temperatura, frecuencia) y la comparación entre ellos es justa.
 	Run_backend<Bench::Sequential_backend>(1, true, *options, report);
 	for (const unsigned threads : options->thread_counts)
 	{
-	    Run_backend<Bench::Loom_backend>(threads, false, *options, report);
-		Run_backend<Bench::Loom_split_backend>(threads, false, *options, report);
+		if (Wants_backend(*options, Bench::Loom_backend::Name()))
+			Run_backend<Bench::Loom_backend>(threads, false, *options, report);
+		if (Wants_backend(*options, Bench::Loom_split_backend::Name()))
+			Run_backend<Bench::Loom_split_backend>(threads, false, *options, report);
 	}
-
 
 	return report.Finish();
 }

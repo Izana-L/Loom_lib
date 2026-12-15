@@ -24,6 +24,7 @@ namespace Bench
 		unsigned warmup = 2;                  // ejecuciones previas que no cuentan
 		std::int64_t deque_capacity = 1024;   // Pool_Config::min_deque_capacity
 		std::string filter;                   // solo los escenarios cuyo nombre contiene esto
+		std::vector<std::string> backends;    // solo estos backends del pool; vacío: todos
 		std::string csv_path;                 // si no está vacío, escribe ahí el CSV
 		bool list_only = false;               // solo lista los escenarios
 	};

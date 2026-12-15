@@ -36,8 +36,10 @@ namespace Bench
 				"  --calentamiento N    ejecuciones previas que no cuentan (por defecto 2)\n"
 				"  --capacidad N        capacidad mínima de cada deque del pool (por defecto 1024)\n"
 				"  --escenario texto    solo los escenarios cuyo nombre contiene el texto\n"
+				"  --backend a,b        solo esos backends del pool (por defecto, todos; los nombres\n"
+				"                       salen con --lista). La referencia secuencial se mide siempre\n"
 				"  --csv ruta           escribe también los resultados en un CSV\n"
-				"  --lista              lista los escenarios y termina\n"
+				"  --lista              lista los escenarios y los backends, y termina\n"
 				"  --ayuda              muestra esta ayuda\n");
 		}
 
@@ -63,6 +65,21 @@ namespace Bench
 				text.remove_prefix(comma + 1);
 			}
 			return !thread_counts.empty();
+		}
+
+		// "a,b" -> {"a", "b"}. Sin nombres vacíos.
+		bool Parse_name_list(std::string_view text, std::vector<std::string>& names)
+		{
+			names.clear();
+			while (true)
+			{
+				const std::size_t comma = text.find(',');
+				const std::string_view item = text.substr(0, comma);
+				if (item.empty()) return false;
+				names.emplace_back(item);
+				if (comma == std::string_view::npos) return true;
+				text.remove_prefix(comma + 1);
+			}
 		}
 
 		std::string Current_date()
@@ -200,6 +217,10 @@ namespace Bench
 			{
 				options.filter = value;
 			}
+			else if (argument == "--backend")
+			{
+				valid = Parse_name_list(value, options.backends);
+			}
 			else if (argument == "--csv")
 			{
 				options.csv_path = value;
@@ -274,6 +295,10 @@ namespace Bench
 		std::printf("Capacidad deque:   %lld\n", static_cast<long long>(options.deque_capacity));
 		std::printf("Hilos medidos:    ");
 		for (const unsigned threads : options.thread_counts) std::printf(" %u", threads);
+		std::printf("\n");
+		std::printf("Backends:         ");
+		if (options.backends.empty()) std::printf(" todos");
+		for (const std::string& backend : options.backends) std::printf(" %s", backend.c_str());
 		std::printf("\n");
 		std::printf("Anota también el commit y si el equipo estaba enchufado.\n");
 

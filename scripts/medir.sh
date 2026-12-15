@@ -12,7 +12,9 @@
 #   2. Lee la topología de la CPU: núcleos rápidos y lentos (CPU híbridas), SMT y cachés L3.
 #   3. Compila Loom_bench en Release dos veces: sin contadores, para los tiempos, y con
 #      contadores, para el diagnóstico.
-#   4. Ejecuta las fases. Por defecto, todas las que tengan sentido en esta CPU.
+#   4. Ejecuta las fases. Por defecto, todas las que tengan sentido en esta CPU. Las fases
+#      del banco miden todos los backends del pool en el mismo CSV; perfstat y latencia miden
+#      el programa entero, así que ejecutan Loom_bench una vez por backend (--backend).
 #   5. Lo guarda todo en resultados/<fecha>_<máquina>_<commit>/ y, si hay python3, escribe
 #      resumen.md con scripts/analizar.py.
 #
@@ -29,6 +31,7 @@ DIR_CONT="$RAIZ/projects/out/build/linux-release-contadores"
 BIN_BASE="$DIR_BASE/Loom_bench"
 BIN_CONT="$DIR_CONT/Loom_bench"
 ESCENARIOS=(vacias trozos_128 trozos_1024 trozos_8192 grandes desiguales recursivo frames)
+BACKENDS=(loom loom_mitades)   # backends del pool de Loom_bench (Loom_bench --lista)
 TODAS_LAS_FASES=(latencia real capacidad homogeneo hibrido smt l3 contadores perfstat carga)
 MAX_HILOS_BANCO=65   # Loom_bench admite como mucho 64 workers más el hilo del banco
 
@@ -64,7 +67,8 @@ Opciones:
   --ayuda             muestra esta ayuda
 
 Fases:
-  latencia    perf sched: cuánto tarda un worker en ejecutarse desde que lo despiertan (pide sudo)
+  latencia    perf sched: cuánto tarda un worker en ejecutarse desde que lo despiertan (pide sudo);
+              una vez por backend
   real        sin restricciones, como en el juego; se repite --rondas veces
   capacidad   el techo de la CPU: una copia secuencial por CPU, todas a la vez, sin pool
   homogeneo   solo un hilo por núcleo rápido: la valoración más limpia del pool
@@ -72,7 +76,7 @@ Fases:
   smt         los dos hilos de cada núcleo rápido, sin los lentos (solo con SMT)
   l3          solo los núcleos rápidos de una L3 (solo si hay varias, p. ej. Ryzen con 2 CCD)
   contadores  compilación con contadores: robos, aparcados, despertados
-  perfstat    perf stat: CPU consumida, cambios de contexto, migraciones
+  perfstat    perf stat: CPU consumida, cambios de contexto, migraciones; una vez por backend
   carga       con stress-ng ocupando un cuarto de las CPUs, y con más hilos que CPUs
 EOF
 }
@@ -466,7 +470,7 @@ declare -A DESCRIPCION=(
 
 detalle() {
 	case $1 in
-		latencia) printf 'escenarios frames y vacias, hilos %s' "$HILOS_LAT" ;;
+		latencia) printf 'escenarios frames y vacias, backends %s, hilos %s' "$(unir "${BACKENDS[@]}")" "$HILOS_LAT" ;;
 		real) printf 'hilos %s, %s rondas' "$HILOS_REAL" "$RONDAS" ;;
 		capacidad)
 			local conjunto nombres=()
@@ -477,7 +481,7 @@ detalle() {
 		smt) printf 'CPUs %s, hilos %s' "$CPUS_SMT" "$HILOS_SMT" ;;
 		l3) printf 'CPUs %s, hilos %s' "$CPUS_L3" "$HILOS_L3" ;;
 		contadores) printf 'hilos %s' "$HILOS_CONT" ;;
-		perfstat) printf '8 escenarios, hilos %s' "$HILOS_PERF" ;;
+		perfstat) printf '%s escenarios, backends %s, hilos %s' "${#ESCENARIOS[@]}" "$(unir "${BACKENDS[@]}")" "$HILOS_PERF" ;;
 		carga) printf 'stress-ng en %s CPUs; hilos %s' "$K_STRESS" "$HILOS_CARGA" ;;
 	esac
 }
@@ -577,7 +581,12 @@ compilar() {
 verificar_binario() {
 	local binario=$1 contadores=$2 salida
 	if [[ ! -x $binario ]]; then info "  No existe $binario"; return 1; fi
-	salida=$("$binario" --hilos 1 --escenario vacias --repeticiones 1 --calentamiento 0 2>&1) || true
+	salida=$("$binario" --hilos 1 --escenario vacias --repeticiones 1 --calentamiento 0 \
+		--backend "$(unir "${BACKENDS[@]}")" 2>&1) || true
+	if grep -q -e '^Argumento no válido: --backend' -e '^Backend desconocido' <<< "$salida"; then
+		info "  ${binario#"$RAIZ"/} no admite --backend $(unir "${BACKENDS[@]}"): vuelve a compilarlo (sin --sin-compilar)"
+		return 1
+	fi
 	if ! grep -q '^Configuración: *Release' <<< "$salida"; then
 		info "  ${binario#"$RAIZ"/} no está compilado en Release"; return 1
 	fi
@@ -660,32 +669,39 @@ fase_perfstat() {
 	if [[ -d $SYS/devices/cpu_core && -d $SYS/devices/cpu_atom ]]; then
 		eventos+=",cpu_core/cycles/,cpu_atom/cycles/"   # ciclos en núcleos P y en núcleos E
 	fi
-	local escenario hilos nombre inicio
+	# Un backend por ejecución: perf stat cuenta el programa entero. Los backends se alternan
+	# dentro de cada escenario y número de hilos para medirlos en las mismas condiciones.
+	local escenario hilos backend nombre inicio
 	for escenario in "${ESCENARIOS[@]}"; do
 		for hilos in ${HILOS_PERF//,/ }; do
-			nombre="perfstat/${escenario}_h$hilos"
-			if (( ! ENSAYO )); then mkdir -p "$OUT/perfstat"; fi
-			inicio=$(date +%s.%N)
-			if correr "$LOGS/$nombre.log" perf stat -x, -e "$eventos" -o "$OUT/$nombre.txt" -- \
-				"$BIN_BASE" --escenario "$escenario" --hilos "$hilos" --repeticiones "$REPETICIONES"; then
-				if (( ! ENSAYO )); then
-					awk -v a="$inicio" -v b="$(date +%s.%N)" 'BEGIN { printf "%.3f\n", b - a }' > "$OUT/$nombre.tiempo"
+			for backend in "${BACKENDS[@]}"; do
+				nombre="perfstat/$backend/${escenario}_h$hilos"
+				if (( ! ENSAYO )); then mkdir -p "$OUT/perfstat/$backend"; fi
+				inicio=$(date +%s.%N)
+				if correr "$LOGS/$nombre.log" perf stat -x, -e "$eventos" -o "$OUT/$nombre.txt" -- \
+					"$BIN_BASE" --backend "$backend" --escenario "$escenario" --hilos "$hilos" \
+					--repeticiones "$REPETICIONES"; then
+					if (( ! ENSAYO )); then
+						awk -v a="$inicio" -v b="$(date +%s.%N)" 'BEGIN { printf "%.3f\n", b - a }' > "$OUT/$nombre.tiempo"
+					fi
 				fi
-			fi
+			done
 		done
 	done
 }
 
 fase_latencia() {
-	local escenario hilos base
+	local escenario hilos backend base
 	for escenario in frames vacias; do
 		for hilos in ${HILOS_LAT//,/ }; do
-			base="$OUT/latencia/${escenario}_h$hilos"
-			if (( ! ENSAYO )); then mkdir -p "$OUT/latencia"; fi
-			correr "$LOGS/latencia/${escenario}_h$hilos.log" sudo perf sched record -o "$base.data" -- \
-				"$BIN_BASE" --escenario "$escenario" --hilos "$hilos" --repeticiones 5 || continue
-			correr "$base.txt" sudo perf sched latency -i "$base.data" --sort max || true
-			if (( ! ENSAYO )); then sudo rm -f "$base.data" "$base.data.old"; fi
+			for backend in "${BACKENDS[@]}"; do
+				base="$OUT/latencia/$backend/${escenario}_h$hilos"
+				if (( ! ENSAYO )); then mkdir -p "$OUT/latencia/$backend"; fi
+				correr "$LOGS/latencia/$backend/${escenario}_h$hilos.log" sudo perf sched record -o "$base.data" -- \
+					"$BIN_BASE" --backend "$backend" --escenario "$escenario" --hilos "$hilos" --repeticiones 5 || continue
+				correr "$base.txt" sudo perf sched latency -i "$base.data" --sort max || true
+				if (( ! ENSAYO )); then sudo rm -f "$base.data" "$base.data.old"; fi
+			done
 		done
 	done
 }
