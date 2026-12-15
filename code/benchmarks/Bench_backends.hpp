@@ -23,7 +23,7 @@
 #include <Loom/Tasks_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
-
+#include <Loom/Parallel_algorithms.hpp>
 #include <cstddef>
 #include <cstdint>
 
@@ -61,14 +61,13 @@ namespace Bench
 		void Fork_join(std::size_t count, const Body& body)
 		{
 			Loom::Tasks_Group group(pool);
-			for (std::size_t index = 0; index < count; ++index)
-				group.Submit([&body, index] { body(index); });
+			group.Submit_for_each(count, body);
 			group.Wait();
 		}
 
 		[[nodiscard]] Loom::Pool_counters Counters() const noexcept { return pool.Counters(); }
 
-	private:
+	protected:
 		static Loom::Pool_Config Config(unsigned threads, std::int64_t deque_capacity)
 		{
 			Loom::Pool_Config config;
@@ -82,4 +81,16 @@ namespace Bench
 		Loom::Thread_Pool pool;
 		Loom::Thread_Registration registration;
 	};
+	class Loom_split_backend : public Loom_backend
+		{
+		public:
+			using Loom_backend::Loom_backend;
+			static const char* Name() noexcept { return "loom_mitades"; }
+
+			template <typename Body>
+			void Fork_join(std::size_t count, const Body& body)
+			{
+				Loom::Parallel_for(pool, 0, count, 1, body);
+			}
+		};
 }

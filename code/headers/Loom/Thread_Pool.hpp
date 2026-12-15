@@ -108,7 +108,8 @@ namespace Loom
         void Schedule_task(Task* task) noexcept;
         bool Try_run_one() noexcept;
         void Park_waiter(const Group_counter& group_counter) noexcept;
-
+        bool Push_task(Task* task) noexcept;
+        void Wake_for_tasks(unsigned count) noexcept;
         // ---- Queries ----
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
@@ -180,7 +181,7 @@ namespace Loom
         // counts it as searching, and only then unparks it.
         void Start_searching() noexcept;
         void Stop_searching() noexcept;
-        void Wake_one_idle_worker() noexcept;
+        void Wake_idle_workers(unsigned count) noexcept;
 
         // ---- Task execution ----
         // The only place that runs a task: read pending, Run(), then decrement pending.

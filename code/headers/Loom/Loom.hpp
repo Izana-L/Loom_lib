@@ -12,3 +12,4 @@
 #include <Loom/Thread_Registration.hpp>
 #include <Loom/detail/Cache_line.hpp>
 #include <Loom/detail/Spin_wait.hpp>
+#include <Loom/Parallel_algorithms.hpp>

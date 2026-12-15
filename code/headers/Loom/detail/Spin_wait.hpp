@@ -4,7 +4,7 @@
 // first, then yields. Internal to Loom, not part of the public API.
 
 #include <thread>
-
+#include <chrono>
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
     #include <immintrin.h>   // _mm_pause
 #elif defined(_M_ARM64)
@@ -13,6 +13,7 @@
 
 namespace Loom::detail
 {
+    inline constexpr std::chrono::microseconds spin_budget{30};
     // Round r of the pause phase issues 2^r CPU pauses (1, 2, 4, ... 32).
     inline constexpr unsigned spin_pause_rounds = 6;
     // Yield rounds after the pause phase, before a worker gives up and parks.

@@ -97,17 +97,10 @@ namespace Loom
     // ---- Submitting and helping ----
     void Thread_Pool::Schedule_task(Task *task) noexcept
     {
-        assert(task->Counter()->pending.load(std::memory_order_relaxed) > 0);
-        Slot& self = Self();
-        if (!self.work_deque.Push(task))
-        {
-            Count_event(self, Pool_counter::Executed_on_full_deque);
-            Execute(self,task);
-            return;
-        }
+        if (!Push_task(task)) return;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (searching_worker_count.load() == 0)
-            Wake_one_idle_worker();
+            Wake_idle_workers(1);
     }
     bool Thread_Pool::Try_run_one() noexcept
     {
@@ -137,6 +130,22 @@ namespace Loom
         }
         else if (!_self.is_waiting.exchange(false))
             _self.parker.Park();
+    }
+    bool Thread_Pool::Push_task(Task* task) noexcept
+    {
+        assert(task->Counter()->pending.load(std::memory_order_relaxed) > 0 && "Task must have pending work");
+        auto& self = Self();
+        if (self.work_deque.Push(task)) [[likely]]
+            return true;
+        Count_event(self, Pool_counter::Executed_on_full_deque);
+        Execute(self, task);
+        return false;
+    }
+    void Thread_Pool::Wake_for_tasks(unsigned count) noexcept
+    {
+        if (count == 0) return;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        Wake_idle_workers(count);
     }
     // ---- Startup and shutdown ----
     unsigned Thread_Pool::Resolve_worker_count(std::optional<unsigned> requested_worker_count)noexcept
@@ -252,14 +261,15 @@ namespace Loom
     }
     Task* Thread_Pool::Spin_for_task(unsigned int worker_index) noexcept
     {
-        for (unsigned round = 0; round < detail::spin_total_rounds; ++round)
-            {
-                if (stopping.load()) return nullptr;
-                if (Task* task = Find_task_by_stealing(worker_index)) return task;
-                if (round + 1 == detail::spin_total_rounds) break;
-                detail::Back_off(round);
-            }
-            return nullptr;
+        const auto deadline = std::chrono::steady_clock::now() + detail::spin_budget;
+        for (unsigned round = 0; ; ++round)
+        {
+            if (stopping.load()) return nullptr;
+            if (Task* task = Find_task_by_stealing(worker_index)) return task;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            detail::Back_off(std::min(round, detail::spin_pause_rounds - 1));
+        }
+        return nullptr;
     }
     Task* Thread_Pool::Announce_idle_and_park(unsigned int worker_index) noexcept
     {
@@ -344,10 +354,10 @@ namespace Loom
 		}
 	}
 	// ---- Searching count and wake-ups ----
-    void Thread_Pool::Wake_one_idle_worker() noexcept
+    void Thread_Pool::Wake_idle_workers(unsigned count) noexcept
     {
         std::uint64_t worker_mask = idle_worker_mask.load();
-        while (worker_mask != 0)
+        while (worker_mask != 0 && count > 0)
         {
             const unsigned i = static_cast<unsigned>(std::countr_zero(worker_mask));
             const std::uint64_t bit = std::uint64_t{1} << i;
@@ -357,7 +367,7 @@ namespace Loom
                 searching_worker_count.fetch_add(1);
                 Count_event(Self(), Pool_counter::Worker_wakes);
                 slots[i]->parker.Unpark();
-                return;
+                --count;
             }
             worker_mask = previous & ~bit;
         }
@@ -373,7 +383,7 @@ namespace Loom
        assert(searching_workers >= 1 && "Stop_searching called by a thread that was not counted as searching");
        if (searching_workers == 1)
        {
-           Wake_one_idle_worker();
+           Wake_idle_workers(1);
        }
     }
     // ---- Task execution ----

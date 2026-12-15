@@ -154,7 +154,11 @@ int main(int argc, char** argv)
 
 	Run_backend<Bench::Sequential_backend>(1, true, *options, report);
 	for (const unsigned threads : options->thread_counts)
-		Run_backend<Bench::Loom_backend>(threads, false, *options, report);
+	{
+	    Run_backend<Bench::Loom_backend>(threads, false, *options, report);
+		Run_backend<Bench::Loom_split_backend>(threads, false, *options, report);
+	}
+
 
 	return report.Finish();
 }

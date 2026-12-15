@@ -5,6 +5,7 @@
 #include <Loom/Task.hpp>
 #include <cassert>
 #include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -13,6 +14,9 @@
 #include <exception>
 #include <new>
 #include <utility>
+#include <algorithm>
+#include <limits>
+#include <climits>
 
 namespace Loom
 {
@@ -43,6 +47,26 @@ public:
 		++task_count;
 		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
 		pool.Schedule_task(task);
+	}
+	template <typename Body>
+	void Submit_for_each(std::size_t count, const Body& body) noexcept
+	{
+         Assert_owner_thread();
+        if(count ==0) return;
+        assert(count <= INT_MAX && "Submit_for_each with more tasks than pending can count");
+        group_counter.pending.fetch_add(static_cast<int>(count),std::memory_order_relaxed);
+        const auto to_wake = static_cast<unsigned>(std::min<std::size_t>(count - 1, pool.Worker_count()));
+        bool woken = false;
+        for (std::size_t i =0 ; i < count; ++i)
+        {
+            Task * task = new (Storage_for_next_task()) Task([&body, i]{body(i);},group_counter);
+            ++task_count;
+            if (!pool.Push_task(task) && !std::exchange(woken, true))
+            {
+                pool.Wake_for_tasks(to_wake);
+            }
+        }
+        if (!woken) pool.Wake_for_tasks(to_wake);
 	}
 	void Wait() noexcept
 	{
