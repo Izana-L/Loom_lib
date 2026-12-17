@@ -13,6 +13,7 @@
 #include <memory>
 #include <atomic>
 #include <optional>
+#include <chrono>
 
 namespace Loom
 {
@@ -23,6 +24,7 @@ namespace Loom
         std::optional<unsigned> requested_worker_count;
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
+        std::chrono::microseconds spin_budget{30};
     };
     enum class Pool_counter : unsigned
     {
@@ -44,6 +46,7 @@ namespace Loom
         // ---- Waiter sleep ----
         Waiter_sleeps,             // Park() calls in Park_waiter with pending != 0: the waiter really went to sleep.
         Waiter_wakes,              // Waiters woken by the thread that brought pending to 0 and won the exchange. Counted before Unpark().
+        Waiter_spins,
 
         Count                      // Not a counter: the number of counters.
     };
@@ -108,6 +111,7 @@ namespace Loom
         void Schedule_task(Task* task) noexcept;
         bool Try_run_one() noexcept;
         void Park_waiter(const Group_counter& group_counter) noexcept;
+        void Wait_until_done(const Group_counter& group_counter) noexcept;
         bool Push_task(Task* task) noexcept;
         void Wake_for_tasks(unsigned count) noexcept;
         // ---- Queries ----
@@ -196,6 +200,7 @@ namespace Loom
         inline static constinit thread_local detail::Thread_identity this_thread_identity{};
         const unsigned worker_count;
         const unsigned slot_count;
+        const std::chrono::microseconds spin_budget;
         std::vector<std::unique_ptr<Slot>> slots;
         std::atomic<bool> stopping{false};
         alignas(detail::cache_line_size) std::atomic<std::uint64_t> idle_worker_mask{0};

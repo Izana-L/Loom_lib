@@ -81,14 +81,10 @@ public:
 	}
 	void Wait() noexcept
 	{
-	    Assert_owner_thread();
-		for (unsigned round = 0; group_counter.pending.load(std::memory_order_acquire) != 0; )
-		{
-            if (pool.Try_run_one()) round = 0;
-            else if (round < detail::spin_total_rounds) detail::Back_off(round++);
-            else { pool.Park_waiter(group_counter); round = 0; }
-		}
-		Destroy_tasks_and_reset();
+		    Assert_owner_thread();
+			if (group_counter.pending.load(std::memory_order_acquire) != 0)
+				pool.Wait_until_done(group_counter);
+			Destroy_tasks_and_reset();
 	}
 
 private:

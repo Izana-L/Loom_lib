@@ -1,6 +1,6 @@
-#include "Loom/Chase_Lev_Deque.hpp"
-#include "Loom/Parker.hpp"
-#include "Loom/Task.hpp"
+#include <Loom/Chase_Lev_Deque.hpp>
+#include <Loom/Parker.hpp>
+#include <Loom/Task.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/detail/Spin_wait.hpp>
 #include <atomic>
@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <algorithm>
+
 
 #ifndef LOOM_POOL_COUNTERS
 #  ifdef NDEBUG
@@ -39,7 +40,10 @@ namespace Loom
     // ---- Construction and destruction ----
     Thread_Pool::Thread_Pool(const Pool_Config& config):worker_count(Resolve_worker_count(config.requested_worker_count))
                                                                      ,slot_count(worker_count + config.max_external_threads)
+                                                                     ,spin_budget(config.spin_budget)
     {
+        assert(config.spin_budget >= std::chrono::microseconds::zero()
+            && "Pool_Config::spin_budget is negative: use 0 to park as soon as there is nothing to do");
         assert(slot_count >= 1 && "No slots: ask for at least one worker or one external thread");
         slots.reserve(slot_count);
         for (unsigned index = 0; index < slot_count; ++index)
@@ -130,6 +134,28 @@ namespace Loom
         }
         else if (!_self.is_waiting.exchange(false))
             _self.parker.Park();
+    }
+    void Thread_Pool::Wait_until_done(const Group_counter& group_counter) noexcept
+    {
+        assert(Slot_index_of_this_thread() == group_counter.owner_index
+            && "Wait_until_done called from a thread that does not own the group: only the owner is woken when pending reaches 0");
+        Slot& self = Self();
+        auto spin = detail::Spin_wait(spin_budget);
+        while (group_counter.pending.load(std::memory_order_acquire) != 0)
+        {
+            if (Try_run_one())
+            {
+                spin.Reset();
+                continue;
+            }
+            if (!spin.Started())
+                Count_event(self, Pool_counter::Waiter_spins);
+            if (!spin.Keep_spinning())
+            {
+                Park_waiter(group_counter);
+                spin.Reset();
+            }
+        }
     }
     bool Thread_Pool::Push_task(Task* task) noexcept
     {
@@ -261,15 +287,13 @@ namespace Loom
     }
     Task* Thread_Pool::Spin_for_task(unsigned int worker_index) noexcept
     {
-        const auto deadline = std::chrono::steady_clock::now() + detail::spin_budget;
-        for (unsigned round = 0; ; ++round)
+        auto spin = detail::Spin_wait(spin_budget);
+        while(true)
         {
             if (stopping.load()) return nullptr;
             if (Task* task = Find_task_by_stealing(worker_index)) return task;
-            if (std::chrono::steady_clock::now() >= deadline) break;
-            detail::Back_off(std::min(round, detail::spin_pause_rounds - 1));
+            if (!spin.Keep_spinning()) return nullptr;
         }
-        return nullptr;
     }
     Task* Thread_Pool::Announce_idle_and_park(unsigned int worker_index) noexcept
     {

@@ -3,8 +3,8 @@
 // Spin-wait policy shared by Thread_Pool and Tasks_Group::Wait: growing CPU pauses
 // first, then yields. Internal to Loom, not part of the public API.
 
-#include <thread>
 #include <chrono>
+#include <cassert>
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
     #include <immintrin.h>   // _mm_pause
 #elif defined(_M_ARM64)
@@ -13,15 +13,12 @@
 
 namespace Loom::detail
 {
-    inline constexpr std::chrono::microseconds spin_budget{30};
+
     // Round r of the pause phase issues 2^r CPU pauses (1, 2, 4, ... 32).
     inline constexpr unsigned spin_pause_rounds = 6;
-    // Yield rounds after the pause phase, before a worker gives up and parks.
-    inline constexpr unsigned spin_yield_rounds = 3;
-    inline constexpr unsigned spin_total_rounds = spin_pause_rounds + spin_yield_rounds;
+
 
     static_assert(spin_pause_rounds < 32, "1u << round would overflow");
-    static_assert(spin_total_rounds > 0, "The spin budget needs at least one round");
 
     // Tells the CPU this is a spin-wait loop. No-op on platforms not listed.
     inline void Cpu_pause() noexcept
@@ -35,18 +32,43 @@ namespace Loom::detail
 #endif
     }
 
-    // One back-off step: 2^round pauses while round < spin_pause_rounds, one yield after that.
-    // Valid for any round, so a wait without a budget can keep calling it past the pause phase.
     inline void Back_off(unsigned round) noexcept
     {
-        if (round < spin_pause_rounds)
-        {
-            const unsigned pause_count = 1u << round;
-            for (unsigned i = 0; i < pause_count; ++i) Cpu_pause();
-        }
-        else
-        {
-            std::this_thread::yield();
-        }
+        assert(round < spin_pause_rounds && "Back_off round out of range: 1u << round would overflow the pause budget");
+        const unsigned pause_count = 1u << round;
+        for (unsigned i = 0; i < pause_count; ++i) Cpu_pause();
     }
+    class Spin_wait
+    {
+    public:
+        explicit Spin_wait(std::chrono::microseconds _budget) noexcept : budget(_budget){ }
+        [[nodiscard]] bool Keep_spinning() noexcept
+        {
+            if (budget <= std::chrono::microseconds::zero())
+                return false;
+            const auto now = Clock::now();
+            if (!started)
+            {
+                started  = true;
+                deadline = now + budget;
+            }
+            else if (now >= deadline)
+                return false;
+            Back_off(round);
+            round += (round + 1 < spin_pause_rounds);
+            return true;
+        }
+        void Reset() noexcept
+        {
+            round =0;
+            started = false;
+        }
+        [[nodiscard]] bool Started() const noexcept{return started;}
+    private:
+            using Clock = std::chrono::steady_clock;
+            std::chrono::microseconds budget;
+            Clock::time_point deadline{};
+            unsigned round = 0;
+            bool started = false;
+    };
 }
