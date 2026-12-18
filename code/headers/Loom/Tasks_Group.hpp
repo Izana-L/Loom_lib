@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Loom/detail/Spin_wait.hpp"
 #include <Loom/Thread_Pool.hpp>
+#include <Loom/detail/Range_task.hpp>
 #include <Loom/Task.hpp>
 #include <cassert>
 #include <atomic>
@@ -16,7 +16,6 @@
 #include <utility>
 #include <algorithm>
 #include <limits>
-#include <climits>
 
 namespace Loom
 {
@@ -24,6 +23,7 @@ namespace Loom
 
     class Tasks_Group
     {
+
 public:
 
     [[nodiscard]] Tasks_Group() noexcept : Tasks_Group(Pool_of_this_thread_or_terminate()){}
@@ -49,42 +49,30 @@ public:
 		pool.Schedule_task(task);
 	}
 
-	template <typename F> [[nodiscard]] bool Submit_without_waking(F&& function) noexcept
-	{
-	    Assert_owner_thread();
-		Task* task = new (Storage_for_next_task()) Task (std::forward<F>(function), group_counter) ;
-		++task_count;
-		group_counter.pending.fetch_add(1,std::memory_order_relaxed);
-		return pool.Push_task(task);
-	}
+
 	template <typename Body>
 	void Submit_for_each(std::size_t count, const Body&& body) = delete;
 	template <typename Body>
 	void Submit_for_each(std::size_t count, const Body& body) noexcept
 	{
-         Assert_owner_thread();
-        if(count ==0) return;
-        assert(count <= INT_MAX && "Submit_for_each with more tasks than pending can count");
-        group_counter.pending.fetch_add(static_cast<int>(count),std::memory_order_relaxed);
-        const auto to_wake = static_cast<unsigned>(std::min<std::size_t>(count - 1, pool.Worker_count()));
-        bool woken = false;
-        for (std::size_t i =0 ; i < count; ++i)
-        {
-            Task * task = new (Storage_for_next_task()) Task([&body, i]{body(i);},group_counter);
-            ++task_count;
-            if (!pool.Push_task(task) && !std::exchange(woken, true))
-            {
-                pool.Wake_for_tasks(to_wake);
-            }
-        }
-        if (!woken) pool.Wake_for_tasks(to_wake);
+        Assert_owner_thread();
+        if(count == 0) return;
+        const std::size_t leaves = count;
+        detail::Range_header& header = Start_range(0, count, leaves, leaves, body);
+        const bool woken = detail::Push_right_halves<Body>(header, 0, leaves);
+
+        Task* first_leaf = new (detail::Range_slot(header, leaves - 1))
+            Task(detail::Range_task<Body>{&header, 0, 1}, group_counter);
+        pool.Push_task(first_leaf);
+
+        if (!woken) detail::Wake_for_leaves(header, leaves);
 	}
 	void Wait() noexcept
 	{
-		    Assert_owner_thread();
-			if (group_counter.pending.load(std::memory_order_acquire) != 0)
-				pool.Wait_until_done(group_counter);
-			Destroy_tasks_and_reset();
+	    Assert_owner_thread();
+		if (group_counter.pending.load(std::memory_order_acquire) != 0)
+			pool.Wait_until_done(group_counter);
+		Destroy_tasks_and_reset();
 	}
 
 private:
@@ -124,6 +112,12 @@ private:
             Task* recovered_task = std::launder(reinterpret_cast<Task*>(task_address));
             std::destroy_at(recovered_task);
         }
+        while (ranges != nullptr)
+        {
+            detail::Range_header* const next = ranges->next;
+            detail::Destroy_range(ranges);
+            ranges = next;
+        }
         task_count = 0;
     }
 
@@ -139,10 +133,23 @@ private:
         index -= inline_tasks;
         return task_blocks[index / tasks_per_block]->bytes + (index% tasks_per_block) * sizeof(Task);
     }
-
+    template <typename Body>
+    detail::Range_header& Start_range(std::size_t begin, std::size_t count, std::size_t leaves,
+                                      std::size_t range_tasks, const Body& body) noexcept
+    {
+        assert(range_tasks <= INT_MAX && "Range with more tasks than pending can count");
+        auto header = detail::Create_range(pool, group_counter, std::addressof(body), begin, count, leaves, range_tasks);
+        header->next = ranges;
+        ranges = header;
+        group_counter.pending.fetch_add(static_cast<int>(range_tasks), std::memory_order_relaxed);
+        return *header;
+    }
+    template <typename Body>
+    friend void Parallel_for(Thread_Pool& pool, std::size_t begin, std::size_t end, std::size_t grain, const Body& body);
 	Loom::Thread_Pool& pool;
 	[[maybe_unused]] std::int32_t creation_depth{0};
 	std::vector<std::unique_ptr<Task_block>> task_blocks;
+	detail::Range_header* ranges{nullptr};
 	std::size_t task_count{0};
 	Group_counter group_counter;
 	alignas(Task) std::byte inline_bytes[inline_tasks * sizeof(Task)];

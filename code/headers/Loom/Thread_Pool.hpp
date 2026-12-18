@@ -114,6 +114,7 @@ namespace Loom
         void Wait_until_done(const Group_counter& group_counter) noexcept;
         bool Push_task(Task* task) noexcept;
         void Wake_for_tasks(unsigned count) noexcept;
+        void Wake_for_range(unsigned count, const Group_counter& group_counter) noexcept;
         // ---- Queries ----
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Pool_of_this_thread() noexcept{return this_thread_identity.joined_pool;}
@@ -178,7 +179,7 @@ namespace Loom
         // Lost_race is retried on the same victim and never treated as empty.
         Task* Find_task_by_stealing(unsigned thief_index) noexcept;
         Task* Steal_from(Slot& thief, unsigned victim_index) noexcept;
-
+        [[nodiscard]] bool Any_task_queued() const noexcept;
         // ---- Searching count and wake-ups ----
         // searching_worker_count tracks the workers looking for work without having any.
         // A worker is woken only when nobody is searching: the waker claims its idle bit,
@@ -192,6 +193,7 @@ namespace Loom
         // After the decrement the Task and its Group may already be destroyed,
         // so nothing may touch them.
         void Execute(Slot& self, Task* task) noexcept;
+        void Wake_waiter(Slot& self, unsigned owner_index) noexcept;
 
         // ---- Data ----
         // Declaration order matters: members are initialized in this order (participant_count

@@ -76,7 +76,13 @@ namespace Loom
             if (!won) return std::nullopt;
             return buffer[static_cast<size_t>(local_bottom & mask)].load(std::memory_order_relaxed);
         }
-
+        std::int64_t Bottom_mark() const noexcept {return bottom.load(std::memory_order_relaxed);}
+        [[nodiscard]] std::optional<Type> Pop_above(std::int64_t mark) noexcept
+        {
+            if(bottom.load(std::memory_order_relaxed) <= mark)
+                return std::nullopt;
+            return Pop();
+        }
         // ---- Thief operations ----
         // Any thread may call Steal. It takes from the top (FIFO) and never blocks.
         [[nodiscard]] Steal_result Steal() noexcept

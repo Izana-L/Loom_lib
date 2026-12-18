@@ -17,7 +17,8 @@
 #include <thread>
 #include <vector>
 
-// Bloqueo y progreso (B1, B2, B3) y la interfaz de bajo nivel (L1, L2, L3).
+// Bloqueo y progreso (B1, B2, B3), el giro de Wait antes de dormir y la interfaz de bajo nivel
+// (L1, L2, L3).
 //
 // Aquí un despertar perdido no se ve como falta de paralelismo sino como un cuelgue: en estas
 // pruebas nadie ayuda mientras espera, así que si el pool no despierta a quien toca, la prueba
@@ -307,6 +308,71 @@ namespace
 		CHECK(state.long_finished.load());
 	}
 
+	// ---- Wait gira antes de dormir (Pool_Config::spin_budget) ----
+
+	// Con 1 worker y el presupuesto de giro dado, el dueño envía una tarea, espera (sin ayudar)
+	// a que el worker la coja y llama a Wait: Wait no tiene nada que ejecutar. La tarea no
+	// termina hasta que sube counter_to_see (o pasan 5 s) y, después, espera hold más.
+	// Devuelve cuánto han subido los contadores; saw dice si counter_to_see llegó a subir.
+	Loom::Pool_counters Wait_for_running_task(std::chrono::microseconds spin_budget, Pool_counter counter_to_see,
+											  std::chrono::milliseconds hold, bool& saw)
+	{
+		Loom::Pool_Config config = Config(1);
+		config.spin_budget = spin_budget;
+		Thread_Pool pool(config);
+		Thread_Registration registration(pool);
+		const Loom::Pool_counters before = pool.Counters();
+
+		std::atomic<bool> started{false};
+		{
+			Tasks_Group group(pool);
+			group.Submit([&] {
+				started.store(true);
+				saw = Spin_until_or_timeout(
+					[&] { return pool.Counters()[counter_to_see] > before[counter_to_see]; }, 5000ms);
+				std::this_thread::sleep_for(hold);
+			});
+			Spin_until([&started] { return started.load(); });
+			group.Wait();
+		}
+		return pool.Counters() - before;
+	}
+
+	// Con presupuesto 0, Wait no gira: el primer intento fallido ya lo manda a dormir, y lo
+	// despierta el worker al terminar la tarea. Un solo episodio sin trabajo, que acaba durmiendo.
+	void Test_wait_with_zero_budget_sleeps()
+	{
+		if (!Thread_Pool::Counters_enabled())
+		{
+			std::printf("Aviso: contadores desactivados; no se comprueba que Wait duerma con presupuesto 0\n");
+			return;
+		}
+		bool saw_sleep = false;
+		const Loom::Pool_counters delta = Wait_for_running_task(0us, Pool_counter::Waiter_sleeps, 0ms, saw_sleep);
+		CHECK(saw_sleep);
+		CHECK(delta[Pool_counter::Waiter_spins] == 1);
+		CHECK(delta[Pool_counter::Waiter_sleeps] == 1);
+		CHECK(delta[Pool_counter::Waiter_wakes] == 1);
+	}
+
+	// Con un presupuesto mucho mayor que lo que dura la tarea, Wait gira hasta que termina y
+	// vuelve sin dormirse: nadie tiene que despertarlo. La tarea sigue 5 ms después de ver que
+	// Wait gira, muy por encima del presupuesto por defecto: con él, Wait ya se habría dormido.
+	void Test_wait_with_large_budget_returns_without_sleeping()
+	{
+		if (!Thread_Pool::Counters_enabled())
+		{
+			std::printf("Aviso: contadores desactivados; no se comprueba que Wait gire sin dormirse\n");
+			return;
+		}
+		bool saw_spin = false;
+		const Loom::Pool_counters delta = Wait_for_running_task(1min, Pool_counter::Waiter_spins, 5ms, saw_spin);
+		CHECK(saw_spin);
+		CHECK(delta[Pool_counter::Waiter_spins] == 1);
+		CHECK(delta[Pool_counter::Waiter_sleeps] == 0);
+		CHECK(delta[Pool_counter::Waiter_wakes] == 0);
+	}
+
 	// ---- L1: Schedule_task ----
 
 	// Con 0 workers, Schedule_task deja la tarea en el deque de quien llama: no se ejecuta
@@ -501,6 +567,8 @@ int main()
 	Test_single_worker_always_wakes();
 	Test_bursts_wake_enough_workers();
 	Test_wait_sleeps_and_is_woken_by_last_task();
+	Test_wait_with_zero_budget_sleeps();
+	Test_wait_with_large_budget_returns_without_sleeping();
 	Test_schedule_task_pushes_to_own_deque();
 	Test_schedule_task_runs_inline_when_full();
 	Test_schedule_task_wakes_a_worker();

@@ -399,6 +399,8 @@ class Analisis:
             ("dentro_de_submit_pct", "dentro de Submit %", "{:.1f}"),
             ("workers_aparcados_por_ejecucion", "aparcados por ejecución", "{:.1f}"),
             ("workers_despertados_por_ejecucion", "despertados por ejecución", "{:.1f}"),
+            # Las carpetas anteriores al giro de Wait no tienen esta columna: salen con «–».
+            ("wait_girando_por_ejecucion", "Wait girando por ejecución", "{:.1f}"),
             ("wait_dormidos_por_ejecucion", "Wait dormidos por ejecución", "{:.1f}"),
         ]
         orden = {e: i for i, e in enumerate(ESCENARIOS)}
@@ -611,7 +613,8 @@ class Analisis:
             "7. Contadores del pool (fase contadores)",
             "Compilación con contadores, sin restricciones. *Aparcados/despertados por ejecución*: si se "
             "acercan al número de Fork_join por ejecución multiplicado por los workers, los workers se "
-            "duermen entre un grupo de tareas y el siguiente.",
+            "duermen entre un grupo de tareas y el siguiente. *Wait girando*: veces que Wait se quedó sin "
+            "nada que ejecutar con tareas pendientes; las que no llegan a *Wait dormidos* las resolvió el giro.",
             contadores.get,
         )
 

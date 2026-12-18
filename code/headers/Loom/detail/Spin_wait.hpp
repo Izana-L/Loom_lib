@@ -1,7 +1,5 @@
 #pragma once
 
-// Spin-wait policy shared by Thread_Pool and Tasks_Group::Wait: growing CPU pauses
-// first, then yields. Internal to Loom, not part of the public API.
 
 #include <chrono>
 #include <cassert>

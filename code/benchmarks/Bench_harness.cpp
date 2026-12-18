@@ -35,12 +35,15 @@ namespace Bench
 				"  --repeticiones N     ejecuciones que cuentan (por defecto 10)\n"
 				"  --calentamiento N    ejecuciones previas que no cuentan (por defecto 2)\n"
 				"  --capacidad N        capacidad mínima de cada deque del pool (por defecto 1024)\n"
+				"  --giro N             µs que gira un hilo sin trabajo antes de dormir; 0 duerme enseguida\n"
+				"                       (por defecto %lld, el del pool)\n"
 				"  --escenario texto    solo los escenarios cuyo nombre contiene el texto\n"
 				"  --backend a,b        solo esos backends del pool (por defecto, todos; los nombres\n"
 				"                       salen con --lista). La referencia secuencial se mide siempre\n"
 				"  --csv ruta           escribe también los resultados en un CSV\n"
 				"  --lista              lista los escenarios y los backends, y termina\n"
-				"  --ayuda              muestra esta ayuda\n");
+				"  --ayuda              muestra esta ayuda\n",
+				static_cast<long long>(Loom::Pool_Config{}.spin_budget.count()));
 		}
 
 		template <typename Number>
@@ -170,6 +173,7 @@ namespace Bench
 	std::optional<Options> Parse_options(int argc, char** argv, int& exit_code)
 	{
 		Options options;
+		options.pool.spin_budget = Loom::Pool_Config{}.spin_budget;
 		exit_code = 0;
 
 		const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
@@ -211,7 +215,13 @@ namespace Bench
 			}
 			else if (argument == "--capacidad")
 			{
-				valid = Parse_number(value, options.deque_capacity) && options.deque_capacity > 0;
+				valid = Parse_number(value, options.pool.deque_capacity) && options.pool.deque_capacity > 0;
+			}
+			else if (argument == "--giro")
+			{
+				std::int64_t microseconds = 0;
+				valid = Parse_number(value, microseconds) && microseconds >= 0;
+				if (valid) options.pool.spin_budget = std::chrono::microseconds(microseconds);
 			}
 			else if (argument == "--escenario")
 			{
@@ -292,7 +302,8 @@ namespace Bench
 		std::printf("Configuración:     %s\n", build_type.c_str());
 		std::printf("Contadores:        %s\n", counters ? "activos" : "desactivados");
 		std::printf("Repeticiones:      %u (+%u de calentamiento)\n", options.repetitions, options.warmup);
-		std::printf("Capacidad deque:   %lld\n", static_cast<long long>(options.deque_capacity));
+		std::printf("Capacidad deque:   %lld\n", static_cast<long long>(options.pool.deque_capacity));
+		std::printf("Giro:              %lld µs\n", static_cast<long long>(options.pool.spin_budget.count()));
 		std::printf("Hilos medidos:    ");
 		for (const unsigned threads : options.thread_counts) std::printf(" %u", threads);
 		std::printf("\n");
@@ -340,9 +351,11 @@ namespace Bench
 		{
 			const Counter_summary& c = *row.counters;
 			std::printf("%31s contadores: %.1f%% robadas · %.2f robos perdidos por robo · %.1f%% dentro de Submit\n"
-						"%31s             %.1f aparcados y %.1f despertados por ejecución · %.1f Wait dormidos\n",
+						"%31s             %.1f aparcados y %.1f despertados por ejecución · %.1f Wait girando"
+						" · %.1f Wait dormidos\n",
 						"", c.stolen_percent, c.lost_races_per_steal, c.inline_percent,
-						"", c.worker_sleeps_per_run, c.worker_wakes_per_run, c.waiter_sleeps_per_run);
+						"", c.worker_sleeps_per_run, c.worker_wakes_per_run, c.waiter_spins_per_run,
+						c.waiter_sleeps_per_run);
 		}
 		std::fflush(stdout);
 	}
@@ -433,7 +446,8 @@ namespace Bench
 
 		file << "fecha,escenario,backend,hilos,tareas_por_ejecucion,repeticiones,mediana_ms,min_ms,max_ms,"
 				"ns_por_tarea,aceleracion,robadas_pct,robos_perdidos_por_robo,dentro_de_submit_pct,"
-				"workers_aparcados_por_ejecucion,workers_despertados_por_ejecucion,wait_dormidos_por_ejecucion\n";
+				"workers_aparcados_por_ejecucion,workers_despertados_por_ejecucion,wait_dormidos_por_ejecucion,"
+				"wait_girando_por_ejecucion\n";
 		const std::string date = Current_date();
 		for (const Row& row : rows)
 		{
@@ -451,11 +465,12 @@ namespace Bench
 			{
 				const Counter_summary& c = *row.counters;
 				file << ',' << c.stolen_percent << ',' << c.lost_races_per_steal << ',' << c.inline_percent << ','
-					 << c.worker_sleeps_per_run << ',' << c.worker_wakes_per_run << ',' << c.waiter_sleeps_per_run;
+					 << c.worker_sleeps_per_run << ',' << c.worker_wakes_per_run << ',' << c.waiter_sleeps_per_run << ','
+					 << c.waiter_spins_per_run;
 			}
 			else
 			{
-				file << ",,,,,,";
+				file << ",,,,,,,";
 			}
 			file << '\n';
 		}

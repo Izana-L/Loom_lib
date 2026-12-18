@@ -110,12 +110,17 @@ namespace Loom
     {
         const unsigned index = Slot_index_of_this_thread();
         assert(index != detail::no_participant &&
-                "Try_run_one_task called from a thread without a slot in this pool: create a Thread_Registration first");
+                "Try_run_one called from a thread without a slot in this pool: create a Thread_Registration first");
         Slot& self = *slots[index];
         Task* task = self.work_deque.Pop().value_or(nullptr);
         if (!task) task = Find_task_by_stealing(index);
         if (!task) return false;
+        const std::int64_t mark = self.work_deque.Bottom_mark();
         Execute(self,task);
+        while (auto brought_task = self.work_deque.Pop_above(mark))
+        {
+            Execute(self, *brought_task);
+        }
         return true;
     }
     void Thread_Pool::Park_waiter(const Group_counter& group_counter) noexcept
@@ -125,7 +130,8 @@ namespace Loom
             && "Park_waiter called from a thread that does not own the group: the last task wakes the owner's slot, so any other thread would sleep forever");
 
         _self.is_waiting.store(true);
-        if (group_counter.pending.load() != 0)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (group_counter.pending.load() != 0 && !Any_task_queued())
         {
             Count_event(_self, Pool_counter::Waiter_sleeps);
             _self.parker.Park();
@@ -172,6 +178,14 @@ namespace Loom
         if (count == 0) return;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         Wake_idle_workers(count);
+    }
+
+    void Thread_Pool::Wake_for_range(unsigned count, const Group_counter& group_counter) noexcept
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if(count != 0) Wake_idle_workers(count);
+        Wake_waiter(Self(), group_counter.owner_index);
+
     }
     // ---- Startup and shutdown ----
     unsigned Thread_Pool::Resolve_worker_count(std::optional<unsigned> requested_worker_count)noexcept
@@ -377,6 +391,15 @@ namespace Loom
             detail::Cpu_pause();
 		}
 	}
+	bool Thread_Pool::Any_task_queued() const noexcept
+	{
+	    for (const std::unique_ptr<Slot>& slot : slots)
+		{
+		    if(!slot->work_deque.Empty())
+						return true;
+	    }
+		return false;
+	}
 	// ---- Searching count and wake-ups ----
     void Thread_Pool::Wake_idle_workers(unsigned count) noexcept
     {
@@ -421,17 +444,19 @@ namespace Loom
         --this_thread_identity.task_depth;
         Count_event(self, Pool_counter::Executed_tasks);
         const unsigned owner = group_counter->owner_index;
-        assert(owner < slot_count && "Group counter has an owner index outside this pool");
         if (group_counter->pending.fetch_sub(1) == 1)
         {
-            Slot& waiter = *slots[owner];
-            if (waiter.is_waiting.load() && waiter.is_waiting.exchange(false))
-            {
-                Count_event(self, Pool_counter::Waiter_wakes);
-                waiter.parker.Unpark();
-            }
-
+            Wake_waiter(self, owner);
         }
     }
-
+    void Thread_Pool::Wake_waiter(Slot& self, unsigned owner_index) noexcept
+    {
+        assert(owner_index < slot_count && "Group counter has an owner index outside this pool");
+        Slot& waiter = *slots[owner_index];
+        if (waiter.is_waiting.load() && waiter.is_waiting.exchange(false))
+        {
+            Count_event(self, Pool_counter::Waiter_wakes);
+            waiter.parker.Unpark();
+        }
+    }
 }

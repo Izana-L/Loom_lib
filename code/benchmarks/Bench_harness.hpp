@@ -17,12 +17,20 @@ namespace Bench
 {
 	// ---- Opciones ----
 
+	// Ajustes del pool que se eligen en la línea de órdenes. El arnés solo los lee y los
+	// muestra; cada backend los pasa a su Pool_Config.
+	struct Pool_settings
+	{
+		std::int64_t deque_capacity = 1024;       // Pool_Config::min_deque_capacity
+		std::chrono::microseconds spin_budget{};  // Pool_Config::spin_budget; sin --giro, el del pool
+	};
+
 	struct Options
 	{
 		std::vector<unsigned> thread_counts;  // hilos que ejecutan tareas, en el orden pedido
 		unsigned repetitions = 10;            // ejecuciones que cuentan
 		unsigned warmup = 2;                  // ejecuciones previas que no cuentan
-		std::int64_t deque_capacity = 1024;   // Pool_Config::min_deque_capacity
+		Pool_settings pool;                   // se pasan a cada backend
 		std::string filter;                   // solo los escenarios cuyo nombre contiene esto
 		std::vector<std::string> backends;    // solo estos backends del pool; vacío: todos
 		std::string csv_path;                 // si no está vacío, escribe ahí el CSV
@@ -64,6 +72,7 @@ namespace Bench
 		double worker_sleeps_per_run = 0;   // veces que un worker aparcó, por ejecución
 		double worker_wakes_per_run = 0;    // veces que se despertó a un worker, por ejecución
 		double waiter_sleeps_per_run = 0;   // veces que Wait se durmió, por ejecución
+		double waiter_spins_per_run = 0;    // veces que Wait se quedó sin nada que ejecutar, por ejecución
 	};
 
 	struct Row

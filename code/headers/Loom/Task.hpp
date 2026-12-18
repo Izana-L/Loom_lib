@@ -3,7 +3,6 @@
 #include <cassert>
 #include <type_traits>
 #include <cstddef>
-#include <cstdint>
 #include <new>
 #include <utility>
 #include <Loom/detail/Cache_line.hpp>

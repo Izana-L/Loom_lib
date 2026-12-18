@@ -90,13 +90,25 @@ namespace
 
 	// ---- 1. Despertares ----
 
-	// Enviar y esperar con Wait, una y otra vez. Con 1 worker, Wait a menudo no encuentra nada
-	// (el worker ya robó la tarea) y aparca: lo tiene que despertar el worker al terminar.
-	void Stress_submit_and_wait(unsigned workers, int rounds)
+	// Las pruebas de este grupo corren con presupuesto de giro 0 y con el de por defecto. Con 0,
+	// los workers y Wait duermen en cuanto no tienen nada que hacer, así que casi cada ronda
+	// pasa por dormir y despertar. Con el de por defecto suelen girar y dormir muy poco.
+	Loom::Pool_Config Config_with_spin(unsigned workers, std::chrono::microseconds spin_budget)
 	{
-		Thread_Pool pool(Config(workers));
+		Loom::Pool_Config config = Config(workers);
+		config.spin_budget = spin_budget;
+		return config;
+	}
+
+	// Enviar y esperar con Wait, una y otra vez. Con 1 worker, Wait a menudo no encuentra nada
+	// (el worker ya robó la tarea); si se le acaba el giro, aparca y lo tiene que despertar el
+	// worker al terminar.
+	void Stress_submit_and_wait(unsigned workers, std::chrono::microseconds spin_budget, int rounds)
+	{
+		Thread_Pool pool(Config_with_spin(workers, spin_budget));
 		Thread_Registration registration(pool);
 		Random random(seed + workers);
+		const Loom::Pool_counters before = pool.Counters();
 
 		std::atomic<int> ran{0};
 		Tasks_Group group(pool);
@@ -112,13 +124,19 @@ namespace
 			group.Wait();
 		}
 		CHECK(ran.load() > 0);
+
+		// No es una garantía, pero con presupuesto 0 y miles de rondas Wait tiene que haberse
+		// dormido alguna vez; si no, la prueba no ha ejercitado el despertar de quien espera.
+		const Loom::Pool_counters delta = pool.Counters() - before;
+		if (Thread_Pool::Counters_enabled() && spin_budget == 0us && delta[Loom::Pool_counter::Waiter_sleeps] == 0)
+			std::printf("Aviso: con presupuesto 0 y %u workers, Wait no ha llegado a dormirse\n", workers);
 	}
 
 	// B2: enviar y esperar sin ayudar. Solo los workers pueden ejecutar la tarea, así que cada
 	// ronda necesita que alguno esté despierto o que lo despierten.
-	void Stress_submit_without_helping(unsigned workers, int rounds)
+	void Stress_submit_without_helping(unsigned workers, std::chrono::microseconds spin_budget, int rounds)
 	{
-		Thread_Pool pool(Config(workers));
+		Thread_Pool pool(Config_with_spin(workers, spin_budget));
 		Thread_Registration registration(pool);
 		Random random(seed + 100 + workers);
 
@@ -328,15 +346,23 @@ namespace
 int main()
 {
 	const unsigned many = Default_workers();
+	// El grupo 1 corre con presupuesto 0 y con el de por defecto (ver Config_with_spin).
+	const std::chrono::microseconds spin_budgets[] = {std::chrono::microseconds{0}, Loom::Pool_Config{}.spin_budget};
 
 	auto start = std::chrono::steady_clock::now();
-	Stress_submit_and_wait(1, 50000);
-	Stress_submit_and_wait(many, 50000);
+	for (const std::chrono::microseconds spin_budget : spin_budgets)
+	{
+		Stress_submit_and_wait(1, spin_budget, 50000);
+		Stress_submit_and_wait(many, spin_budget, 50000);
+	}
 	Report("enviar y esperar", start);
 
 	start = std::chrono::steady_clock::now();
-	Stress_submit_without_helping(1, 20000);
-	Stress_submit_without_helping(many, 20000);
+	for (const std::chrono::microseconds spin_budget : spin_budgets)
+	{
+		Stress_submit_without_helping(1, spin_budget, 20000);
+		Stress_submit_without_helping(many, spin_budget, 20000);
+	}
 	Report("enviar sin ayudar (B2)", start);
 
 	start = std::chrono::steady_clock::now();

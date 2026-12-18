@@ -52,6 +52,7 @@ namespace
 		summary.worker_sleeps_per_run = value(Pool_counter::Worker_sleeps) / runs;
 		summary.worker_wakes_per_run = value(Pool_counter::Worker_wakes) / runs;
 		summary.waiter_sleeps_per_run = value(Pool_counter::Waiter_sleeps) / runs;
+		summary.waiter_spins_per_run = value(Pool_counter::Waiter_spins) / runs;
 		return summary;
 	}
 
@@ -120,7 +121,7 @@ namespace
 	template <typename Backend>
 	void Run_backend(unsigned threads, bool is_reference, const Bench::Options& options, Bench::Report& report)
 	{
-		Backend backend(threads, options.deque_capacity);
+		Backend backend(threads, options.pool);
 		Measurer<Backend> measure(backend, threads, is_reference, options, report);
 		Bench::Run_all_scenarios(backend, measure);
 	}
@@ -165,7 +166,7 @@ int main(int argc, char** argv)
 
 	if (options->list_only)
 	{
-		Bench::Sequential_backend backend(1, options->deque_capacity);
+		Bench::Sequential_backend backend(1, options->pool);
 		Lister lister;
 		std::printf("Escenarios:\n");
 		Bench::Run_all_scenarios(backend, lister);

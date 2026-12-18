@@ -4,13 +4,15 @@
 //
 // Un backend es una clase con:
 //
-//   explicit Backend(unsigned threads, std::int64_t deque_capacity);
+//   Backend(unsigned threads, const Pool_settings& settings);
 //   static const char* Name();
 //   template <typename Body> void Fork_join(std::size_t count, const Body& body);
 //
 // Fork_join ejecuta body(0) … body(count − 1), cada una como una tarea, y vuelve cuando han
 // terminado todas. Tiene que poder llamarse desde dentro de una tarea (escenario «recursivo»).
 // threads es el número de hilos que ejecutan tareas, contando el que llama a Fork_join.
+// settings son los ajustes del pool pedidos en la línea de órdenes (Bench_harness.hpp); un
+// backend que no es Loom puede ignorarlos.
 //
 // Si además tiene Counters(), que devuelve Loom::Pool_counters, el arnés calcula las
 // proporciones de los contadores.
@@ -20,12 +22,13 @@
 // esperar desde dentro de una tarea, sáltale el escenario «recursivo» con --escenario o
 // con una comprobación en Run_all_scenarios.
 
+#include "Bench_harness.hpp"
+
 #include <Loom/Tasks_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 #include <Loom/Parallel_algorithms.hpp>
 #include <cstddef>
-#include <cstdint>
 
 namespace Bench
 {
@@ -34,7 +37,7 @@ namespace Bench
 	class Sequential_backend
 	{
 	public:
-		Sequential_backend(unsigned /*threads*/, std::int64_t /*deque_capacity*/) noexcept {}
+		Sequential_backend(unsigned /*threads*/, const Pool_settings& /*settings*/) noexcept {}
 		static const char* Name() noexcept { return "secuencial"; }
 
 		template <typename Body>
@@ -49,8 +52,8 @@ namespace Bench
 	class Loom_backend
 	{
 	public:
-		Loom_backend(unsigned threads, std::int64_t deque_capacity)
-			: pool(Config(threads, deque_capacity)), registration(pool)
+		Loom_backend(unsigned threads, const Pool_settings& settings)
+			: pool(Config(threads, settings)), registration(pool)
 		{
 		}
 		static const char* Name() noexcept { return "loom"; }
@@ -68,12 +71,13 @@ namespace Bench
 		[[nodiscard]] Loom::Pool_counters Counters() const noexcept { return pool.Counters(); }
 
 	protected:
-		static Loom::Pool_Config Config(unsigned threads, std::int64_t deque_capacity)
+		static Loom::Pool_Config Config(unsigned threads, const Pool_settings& settings)
 		{
 			Loom::Pool_Config config;
 			config.requested_worker_count = threads > 0 ? threads - 1 : 0;
 			config.max_external_threads = 1;
-			config.min_deque_capacity = deque_capacity;
+			config.min_deque_capacity = settings.deque_capacity;
+			config.spin_budget = settings.spin_budget;
 			return config;
 		}
 
