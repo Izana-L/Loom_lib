@@ -14,8 +14,9 @@
 #include <type_traits>
 #include <vector>
 
-// Parallel_for: parte [begin, end) por la mitad hasta trozos de grain índices o menos y llama
-// a body(i) una vez por índice. Vuelve cuando han terminado todos.
+// Parallel_for: parte [begin, end) en hojas iguales de grain índices o menos (tantas como
+// end − begin entre grain, redondeando hacia arriba), las reparte por mitades y llama a body(i)
+// una vez por índice. Vuelve cuando han terminado todos.
 //
 // Como en el resto de pruebas, ninguna depende de en qué hilo cae cada índice (T7): solo de
 // que cada uno corre una vez, de que ninguno se sale del rango y de que la llamada no se cuelga.
@@ -30,15 +31,23 @@ namespace
 	constexpr Worker_count default_workers = std::nullopt;
 
 	constexpr std::int64_t default_capacity = 1024;
-	// Capacidad mínima del deque: en cuanto el árbol se ensancha, Submit ejecuta dentro.
+	// Capacidad mínima del deque: en cuanto la bajada empuja más de dos mitades, la que no cabe
+	// se ejecuta dentro.
 	constexpr std::int64_t tiny_capacity = 2;
 
-	Loom::Pool_Config Config(Worker_count workers, std::int64_t capacity = default_capacity, unsigned external_threads = 4)
+	// Presupuesto de giro: 0 duerme en cuanto no hay nada que hacer; el de por defecto gira un
+	// poco antes. La prueba de progreso corre con los dos.
+	const std::chrono::microseconds no_spin{0};
+	const std::chrono::microseconds default_spin = Loom::Pool_Config{}.spin_budget;
+
+	Loom::Pool_Config Config(Worker_count workers, std::int64_t capacity = default_capacity, unsigned external_threads = 4,
+							 std::chrono::microseconds spin_budget = default_spin)
 	{
 		Loom::Pool_Config config;
 		config.requested_worker_count = workers;
 		config.min_deque_capacity = capacity;
 		config.max_external_threads = external_threads;
+		config.spin_budget = spin_budget;
 		return config;
 	}
 
@@ -93,7 +102,9 @@ namespace
 		CHECK(failed_ranges == 0);
 	}
 
-	// Índices al final de size_t: la mitad se calcula sin desbordar y end no se visita.
+	// Índices al final de size_t: el principio de cada hoja se calcula sin desbordar y end no se
+	// visita. Con grain 1 cada hoja es un índice; con grain 7, 1000 / 7 no es exacto y las
+	// primeras hojas llevan un índice más, también la última, que acaba justo en end.
 	void Test_indices_near_size_max()
 	{
 		constexpr std::size_t count = 1000;
@@ -105,13 +116,19 @@ namespace
 
 		std::vector<int> slots(count, 0);
 		std::atomic<unsigned> out_of_range{0};
-		Loom::Parallel_for(pool, begin, end, 1, [&slots, &out_of_range](std::size_t index) {
-			if (index < begin || index >= end) out_of_range.fetch_add(1);
-			else ++slots[index - begin];
-		});
+		unsigned failed_grains = 0;
+		for (const std::size_t grain : {std::size_t{1}, std::size_t{7}})
+		{
+			for (int& slot : slots) slot = 0;
+			Loom::Parallel_for(pool, begin, end, grain, [&slots, &out_of_range](std::size_t index) {
+				if (index < begin || index >= end) out_of_range.fetch_add(1);
+				else ++slots[index - begin];
+			});
+			if (!All_equal(slots, 0, count, 1)) ++failed_grains;
+		}
 
 		CHECK(out_of_range.load() == 0);
-		CHECK(All_equal(slots, 0, count, 1));
+		CHECK(failed_grains == 0);
 	}
 
 	// ---- Trozos que no se parten ----
@@ -274,11 +291,14 @@ namespace
 	// reparto por mitades llega a los W workers y estos despiertan: si alguno se quedara
 	// dormido con trabajo pendiente, la prueba se colgaría y ctest la daría por fallida al pasar
 	// su tiempo límite. Antes de cada ronda se deja que los workers se duerman.
-	void Test_every_thread_takes_part(unsigned workers)
+	//
+	// Con presupuesto de giro 0, un worker que no encuentra nada se duerme enseguida: las
+	// mitades que otro worker corta después tienen que despertar a quien haga falta.
+	void Test_every_thread_takes_part(unsigned workers, std::chrono::microseconds spin_budget)
 	{
 		constexpr int round_count = 20;
 
-		Thread_Pool pool(Config(workers));
+		Thread_Pool pool(Config(workers, default_capacity, 4, spin_budget));
 		Thread_Registration registration(pool);
 
 		const std::size_t count = std::size_t{workers} + 1;
@@ -377,8 +397,9 @@ int main()
 			Test_nested(workers, capacity);
 		}
 	}
-	for (const unsigned workers : {1u, 2u, 3u})
-		Test_every_thread_takes_part(workers);
+	for (const std::chrono::microseconds spin_budget : {no_spin, default_spin})
+		for (const unsigned workers : {1u, 2u, 3u})
+			Test_every_thread_takes_part(workers, spin_budget);
 	Test_wakes_sleepers_before_first_index();
 
 	return Loom_test::Result("Test_parallel_for");

@@ -28,11 +28,18 @@ namespace
 	// Capacidad mínima del deque: casi todo se ejecuta inline dentro de Submit.
 	constexpr std::int64_t tiny_capacity = 2;
 
-	Loom::Pool_Config Config(Worker_count workers, std::int64_t capacity = default_capacity)
+	// Presupuesto de giro: 0 duerme en cuanto no hay nada que hacer; el de por defecto gira un
+	// poco antes. Las pruebas de despertar corren con los dos.
+	const std::chrono::microseconds no_spin{0};
+	const std::chrono::microseconds default_spin = Loom::Pool_Config{}.spin_budget;
+
+	Loom::Pool_Config Config(Worker_count workers, std::int64_t capacity = default_capacity,
+							 std::chrono::microseconds spin_budget = default_spin)
 	{
 		Loom::Pool_Config config;
 		config.requested_worker_count = workers;
 		config.min_deque_capacity = capacity;
+		config.spin_budget = spin_budget;
 		return config;
 	}
 
@@ -60,7 +67,6 @@ namespace
 	static_assert(std::is_nothrow_destructible_v<Tasks_Group>);
 	static_assert(noexcept(std::declval<Tasks_Group&>().Wait()));
 	static_assert(noexcept(std::declval<Tasks_Group&>().Submit([] {})));
-	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_without_waking([] {})));
 	using Empty_body = decltype([](std::size_t) {});
 	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_for_each(std::size_t{1}, std::declval<const Empty_body&>())));
 	// Un cuerpo con nombre se acepta; un temporal o un std::move no compilan.
@@ -366,9 +372,10 @@ namespace
 	// ---- Submit_for_each ----
 
 	// Cada índice de 0 a count − 1 se ejecuta una vez y ninguno de fuera. Los tamaños rozan los
-	// bordes del almacén del Group: 0 (no llama al cuerpo), las 4 tareas en línea (4 y 5) y el
-	// primer bloque de 64 (67, 68 y 69). El cuerpo vive hasta Wait: las tareas lo usan por
-	// referencia.
+	// bordes del reparto por mitades: 0 (no llama al cuerpo ni reserva nada), 1 (una hoja, sin
+	// cortes), 2 (un corte), 3 y 5 (mitades desiguales), potencias de dos y sus vecinos (4, 63,
+	// 64, 67, 68, 69) y rangos con muchos niveles de cortes (200 y 1000). El cuerpo vive hasta
+	// Wait: las tareas lo usan por referencia.
 	void Test_for_each_every_index_once(Worker_count workers, std::int64_t capacity)
 	{
 		constexpr std::size_t counts[] = {0, 1, 2, 3, 4, 5, 63, 64, 67, 68, 69, 200, 1000};
@@ -395,9 +402,11 @@ namespace
 	}
 
 	// El mismo Group, rondas que mezclan Submit y Submit_for_each en cuatro tramos (Submit,
-	// Submit_for_each, Submit, Submit_for_each) con tamaños que van de 0 a 200. Los dos caminos
-	// comparten el almacén y el contador de pendientes: ninguna tarea se pierde ni se ejecuta
-	// dos veces, Wait espera a todas y los bloques se reutilizan bien tras cada Wait.
+	// Submit_for_each, Submit, Submit_for_each) con tamaños que van de 0 a 200. Submit guarda sus
+	// tareas en el almacén del Group y cada Submit_for_each en su propia reserva, pero todos
+	// cuentan en el mismo contador de pendientes: ninguna tarea se pierde ni se ejecuta dos
+	// veces, Wait espera a todas y libera las reservas, y los bloques se reutilizan bien tras
+	// cada Wait.
 	void Test_for_each_mixed_with_submit(Worker_count workers)
 	{
 		constexpr std::size_t round_count = 300;
@@ -467,8 +476,9 @@ namespace
 		CHECK(All_equal(slots, 0, task_count, 1));
 	}
 
-	// Con 0 workers nadie roba: con la capacidad por defecto las 300 tareas caben en el deque,
-	// Submit_for_each no ejecuta ninguna y todas corren en Wait, en el hilo que envía.
+	// Con 0 workers nadie roba: con la capacidad por defecto las mitades de la bajada y la
+	// primera hoja caben en el deque, Submit_for_each no ejecuta ninguna y todas corren en Wait,
+	// en el hilo que envía, que es también el que corta las mitades.
 	void Test_for_each_no_workers()
 	{
 		constexpr std::size_t task_count = 300;
@@ -504,8 +514,9 @@ namespace
 	}
 
 	// Como Test_full_deque_runs_inline, pero con Submit_for_each: el único worker está ocupado
-	// y el deque tiene capacidad 2, así que Push_task devuelve false y casi todas las tareas se
-	// ejecutan dentro de Submit_for_each. Todas las casillas valen 1 igualmente.
+	// y el deque tiene capacidad 2. Las dos primeras mitades de la bajada caben; desde la
+	// tercera, Push_task devuelve false y esa mitad, con todo lo que corta, se ejecuta dentro de
+	// Submit_for_each. Todas las casillas valen 1 igualmente.
 	void Test_for_each_full_deque_runs_inline()
 	{
 		constexpr std::size_t task_count = 1000;
@@ -543,34 +554,95 @@ namespace
 		CHECK(All_equal(slots, 0, task_count, 1));
 	}
 
-	// ---- Submit_without_waking ----
-
-	// Con 0 workers nadie roba y el deque de capacidad 2 se llena con las dos primeras tareas.
-	// Mientras caben, Submit_without_waking devuelve true y no ejecuta nada. La tercera no
-	// cabe: devuelve false y ya se ha ejecutado dentro, en el hilo que envía. Wait ejecuta el
-	// resto, y cada tarea corre una sola vez.
-	void Test_without_waking_full_deque()
+	// El mismo Group, rondas con tres rangos antes de cada Wait: uno de 1 índice, otro de 2 y
+	// otro que va de 0 a 200 (37 y 201 son primos entre sí, así que pasa por todos). Son los
+	// bordes de la bajada: el de 1 no corta nada y el de 2 corta una vez. Cada rango tiene su
+	// propia reserva y todas cuelgan del Group hasta Wait, que las libera; después el Group
+	// sirve para la ronda siguiente.
+	void Test_for_each_several_ranges_reuse_group(Worker_count workers, std::int64_t capacity)
 	{
-		Loom::Thread_Pool pool(Config(0u, tiny_capacity));
+		constexpr std::size_t round_count = 300;
+		constexpr std::size_t max_count = 200;
+		// Casilla 0: el rango de 1. Casillas 1 y 2: el de 2. Desde la 3: el variable.
+		constexpr std::size_t first_variable = 3;
+
+		Loom::Thread_Pool pool(Config(workers, capacity));
 		Loom::Thread_Registration registration(pool);
 
-		int runs[3] = {0, 0, 0};
+		std::vector<int> slots(first_variable + max_count, 0);
+		const auto one = [&slots](std::size_t index) { ++slots[index]; };
+		const auto two = [&slots](std::size_t index) { ++slots[1 + index]; };
+		const auto variable = [&slots](std::size_t index) { ++slots[first_variable + index]; };
 		Tasks_Group group(pool);
-		const bool first_queued = group.Submit_without_waking([&runs] { ++runs[0]; });
-		const bool second_queued = group.Submit_without_waking([&runs] { ++runs[1]; });
-		const int ran_while_queuing = runs[0] + runs[1];
-		const bool third_queued = group.Submit_without_waking([&runs] { ++runs[2]; });
-		const int third_ran_inside = runs[2];
-		group.Wait();
+		std::size_t failed_rounds = 0;
+		for (std::size_t round = 0; round < round_count; ++round)
+		{
+			const std::size_t count = (round * 37) % (max_count + 1);
+			for (int& slot : slots) slot = 0;
 
-		CHECK(first_queued);
-		CHECK(second_queued);
-		CHECK(ran_while_queuing == 0);
-		CHECK(!third_queued);
-		CHECK(third_ran_inside == 1);
-		CHECK(runs[0] == 1);
-		CHECK(runs[1] == 1);
-		CHECK(runs[2] == 1);
+			group.Submit_for_each(1, one);
+			group.Submit_for_each(2, two);
+			group.Submit_for_each(count, variable);
+			group.Wait();
+
+			const std::size_t used = first_variable + count;
+			if (!All_equal(slots, 0, used, 1) || !All_equal(slots, used, slots.size(), 0))
+				++failed_rounds;
+		}
+
+		CHECK(failed_rounds == 0);
+	}
+
+	// Con 0 workers y dos hilos, cada uno envía sus rangos y los espera. Mientras uno espera,
+	// roba trozos del rango del otro, los parte y empuja las mitades a su propio deque: tiene
+	// que terminarlas antes de volver de Wait, porque nadie más las espera. Los dos terminan
+	// todas sus rondas y cada índice corre una vez.
+	//
+	// Cada ronda se registra y se da de baja: al destruir la Thread_Registration, el assert de
+	// Unregister_current_thread comprueba que el deque ha quedado vacío justo después de Wait
+	// (en Debug y con linux-tsan, que no definen NDEBUG). Si el hilo siguiera registrado, lo que
+	// dejara en su deque lo acabaría sacando él mismo en la ronda siguiente y no se notaría.
+	// Con presupuesto de giro 0, quien espera se duerme en cuanto no encuentra nada, y lo tiene
+	// que despertar quien empuja una mitad de su rango.
+	void Test_for_each_two_callers_no_workers(std::chrono::microseconds spin_budget)
+	{
+		constexpr unsigned callers = 2;
+		constexpr int round_count = 2000;
+		constexpr std::size_t max_count = 64;
+
+		Loom::Thread_Pool pool(Config(0u, default_capacity, spin_budget));
+
+		std::atomic<unsigned> ready{0};
+		std::atomic<unsigned> failed_rounds{0};
+		std::vector<std::thread> threads;
+		for (unsigned caller = 0; caller < callers; ++caller)
+		{
+			threads.emplace_back([&pool, &ready, &failed_rounds, caller] {
+				ready.fetch_add(1);
+				while (ready.load() < callers) std::this_thread::yield();
+
+				std::vector<int> slots(max_count, 0);
+				const auto body = [&slots](std::size_t index) { ++slots[index]; };
+				for (int round = 0; round < round_count; ++round)
+				{
+					// Tamaños de 1 a 64, distintos en cada hilo para que los rangos no vayan a la par.
+					const std::size_t count = 1 + (static_cast<std::size_t>(round) * 37 + caller * 11) % max_count;
+					for (int& slot : slots) slot = 0;
+					{
+						Loom::Thread_Registration registration(pool);
+						Tasks_Group group(pool);
+						group.Submit_for_each(count, body);
+						group.Wait();
+					}
+
+					if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, max_count, 0))
+						failed_rounds.fetch_add(1);
+				}
+			});
+		}
+		for (std::thread& thread : threads) thread.join();
+
+		CHECK(failed_rounds.load() == 0);
 	}
 
 	// W + 1 tareas que se esperan unas a otras: cada una apunta su hilo, avisa de que ha
@@ -578,11 +650,15 @@ namespace
 	// hilo que espera ejecutan una cada uno a la vez, así que si Submit_for_each dejara
 	// dormidos a workers con trabajo pendiente, la prueba se colgaría y ctest la daría por
 	// fallida al pasar su tiempo límite. Antes de cada ronda se deja que los workers se duerman.
-	void Test_for_each_wakes_sleeping_workers(unsigned workers)
+	//
+	// Con presupuesto de giro 0 también el que espera se duerme en cuanto no tiene nada que
+	// hacer: si los workers roban todo antes de su primer intento, se duerme, y la hoja que un
+	// worker corta después tiene que despertarlo (o Park_waiter verla antes de dormir).
+	void Test_for_each_wakes_sleeping_workers(unsigned workers, std::chrono::microseconds spin_budget)
 	{
 		constexpr int round_count = 20;
 
-		Loom::Thread_Pool pool(Config(workers));
+		Loom::Thread_Pool pool(Config(workers, default_capacity, spin_budget));
 		Loom::Thread_Registration registration(pool);
 
 		const std::size_t task_count = std::size_t{workers} + 1;
@@ -622,7 +698,6 @@ int main()
 	Test_for_each_body_is_not_copied();
 	Test_for_each_no_workers();
 	Test_for_each_full_deque_runs_inline();
-	Test_without_waking_full_deque();
 
 	for (const Worker_count workers : {Worker_count{0u}, Worker_count{1u}, Worker_count{2u}, default_workers})
 	{
@@ -633,10 +708,15 @@ int main()
 		{
 			Test_nested_tree(workers, capacity);
 			Test_for_each_every_index_once(workers, capacity);
+			Test_for_each_several_ranges_reuse_group(workers, capacity);
 		}
 	}
-	for (const unsigned workers : {1u, 2u, 3u})
-		Test_for_each_wakes_sleeping_workers(workers);
+	for (const std::chrono::microseconds spin_budget : {no_spin, default_spin})
+	{
+		Test_for_each_two_callers_no_workers(spin_budget);
+		for (const unsigned workers : {1u, 2u, 3u})
+			Test_for_each_wakes_sleeping_workers(workers, spin_budget);
+	}
 
 	return Loom_test::Result("Test_tasks_group");
 }

@@ -2,6 +2,7 @@
 #include <Loom/Tasks_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
+#include <Loom/detail/Spin_wait.hpp>
 
 #include <atomic>
 #include <cstddef>

@@ -3,6 +3,7 @@
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -508,6 +509,93 @@ namespace
 		CHECK(!pool.Try_run_one());
 	}
 
+	// Quien trae trabajo a su deque lo termina. Dos hilos registrados y 0 workers. El otro hilo
+	// envía un rango de 8 índices y no hace nada más hasta que se le avisa: en su deque quedan,
+	// de lo más antiguo a lo más nuevo, [4,8), [2,4), [1,2) y [0,1). El principal, con su deque
+	// vacío, llama una vez a Try_run_one: roba [4,8), la más antigua, empuja a su propio deque
+	// [6,8) y [5,6) y ejecuta el índice 4. Antes de volver tiene que sacar y ejecutar lo que ha
+	// empujado: al volver han corrido los índices 4 a 7, todos en el principal, y ninguno de 0 a
+	// 3. Si dejara [6,8) o [5,6) en su deque, nadie que espere los vería suyos y el principal se
+	// daría de baja con tareas pendientes.
+	void Test_try_run_one_finishes_stolen_range()
+	{
+		constexpr std::size_t count = 8;
+		constexpr std::size_t stolen_first = 4;
+		Thread_Pool pool(Config(0, 2));
+		Thread_Registration registration(pool);
+
+		const std::thread::id main_thread = std::this_thread::get_id();
+		std::array<std::atomic<int>, count> runs{};
+		std::array<std::atomic<bool>, count> ran_on_main{};
+		std::atomic<bool> submitted{false};
+		std::atomic<bool> may_wait{false};
+		std::thread other([&] {
+			Thread_Registration other_registration(pool);
+			const auto body = [&runs, &ran_on_main, main_thread](std::size_t index) {
+				ran_on_main[index].store(std::this_thread::get_id() == main_thread);
+				runs[index].fetch_add(1);
+			};
+			Tasks_Group group(pool);
+			group.Submit_for_each(count, body);
+			submitted.store(true);
+			Spin_until([&may_wait] { return may_wait.load(); });
+			group.Wait();
+		});
+		Spin_until([&submitted] { return submitted.load(); });
+
+		const bool ran_one = pool.Try_run_one();
+		unsigned wrong_after_try = 0;
+		for (std::size_t index = 0; index < count; ++index)
+		{
+			const bool stolen = index >= stolen_first;
+			if (runs[index].load() != (stolen ? 1 : 0)) ++wrong_after_try;
+			if (stolen && !ran_on_main[index].load()) ++wrong_after_try;
+		}
+		may_wait.store(true);
+		other.join();
+
+		CHECK(ran_one);
+		CHECK(wrong_after_try == 0);
+		// El resto lo ejecuta el otro hilo en su Wait.
+		unsigned wrong_at_end = 0;
+		for (std::size_t index = 0; index < count; ++index)
+		{
+			if (runs[index].load() != 1) ++wrong_at_end;
+			if (index < stolen_first && ran_on_main[index].load()) ++wrong_at_end;
+		}
+		CHECK(wrong_at_end == 0);
+	}
+
+	// Lo que ya había en el deque antes de la marca no se toca. Con 0 workers, el principal
+	// deja en su deque una tarea suelta y después un rango de 4 índices: de lo más antiguo a lo
+	// más nuevo quedan la suelta, [2,4), [1,2) y [0,1). Cada Try_run_one saca lo más nuevo y
+	// termina lo que eso empuja, y nada más: el primero ejecuta el índice 0, el segundo el 1, el
+	// tercero [2,4), que empuja [3,4) y lo ejecuta antes de volver, y solo el cuarto la suelta.
+	void Test_try_run_one_leaves_older_tasks()
+	{
+		Thread_Pool pool(Config(0, 1));
+		Thread_Registration registration(pool);
+
+		std::array<int, 4> runs{};
+		int loose_runs = 0;
+		const auto body = [&runs](std::size_t index) { ++runs[index]; };
+		Tasks_Group group(pool);
+		group.Submit([&loose_runs] { ++loose_runs; });
+		group.Submit_for_each(runs.size(), body);
+
+		CHECK(pool.Try_run_one());
+		CHECK(runs == std::array<int, 4>{1, 0, 0, 0});
+		CHECK(pool.Try_run_one());
+		CHECK(runs == std::array<int, 4>{1, 1, 0, 0});
+		CHECK(pool.Try_run_one());
+		CHECK(runs == std::array<int, 4>{1, 1, 1, 1});
+		CHECK(loose_runs == 0);
+		CHECK(pool.Try_run_one());
+		CHECK(loose_runs == 1);
+		CHECK(!pool.Try_run_one());
+		group.Wait();
+	}
+
 	// Sin tareas en ninguna ranura, Try_run_one devuelve false.
 	void Test_try_run_one_with_nothing_to_do()
 	{
@@ -529,6 +617,61 @@ namespace
 		Group_counter counter(pool.Thread_index());
 		for (int call = 0; call < 5; ++call)
 			pool.Park_waiter(counter);
+		CHECK(counter.pending.load() == 0);
+	}
+
+	// Park_waiter vuelve a mirar los deques antes de dormir: con tareas pendientes y algo que
+	// robar en otro deque, vuelve sin dormir, para que quien espera lo robe. Es la mitad del
+	// protocolo que impide que el dueño de un rango se duerma justo cuando otro hilo empuja una
+	// mitad de ese rango (la otra mitad es el aviso de quien empuja).
+	//
+	// Con 0 workers, el otro hilo deja una tarea en su deque y espera. El principal tiene una
+	// tarea pendiente que no está en ningún deque y llama a Park_waiter. Si durmiera, nadie lo
+	// despertaría: la prueba se colgaría y ctest la daría por fallida al pasar su tiempo límite.
+	void Test_park_waiter_does_not_sleep_with_queued_task()
+	{
+		Thread_Pool pool(Config(0, 2));
+		Thread_Registration registration(pool);
+
+		// Pendiente, pero en ningún deque hasta el final.
+		Group_counter counter(pool.Thread_index());
+		int held_runs = 0;
+		Task held([&held_runs] { ++held_runs; }, counter);
+		counter.pending.fetch_add(1);
+
+		std::atomic<bool> queued{false};
+		std::atomic<bool> waiter_returned{false};
+		std::atomic<int> other_runs{0};
+		bool other_ran_own = false;
+		std::thread other([&] {
+			Thread_Registration other_registration(pool);
+			Group_counter other_counter(pool.Thread_index());
+			Task queued_task([&other_runs] { other_runs.fetch_add(1); }, other_counter);
+			other_counter.pending.fetch_add(1);
+			pool.Schedule_task(&queued_task);
+			queued.store(true);
+			Spin_until([&waiter_returned] { return waiter_returned.load(); });
+			// Park_waiter no ejecuta nada: su tarea sigue en su deque.
+			other_ran_own = pool.Try_run_one() && other_counter.pending.load() == 0;
+		});
+		Spin_until([&queued] { return queued.load(); });
+
+		const Loom::Pool_counters before = pool.Counters();
+		pool.Park_waiter(counter);
+		const Loom::Pool_counters delta = pool.Counters() - before;
+		const int other_runs_while_parking = other_runs.load();
+		waiter_returned.store(true);
+		other.join();
+
+		CHECK(counter.pending.load() == 1);
+		CHECK(other_runs_while_parking == 0);
+		CHECK(other_ran_own);
+		if (Thread_Pool::Counters_enabled()) CHECK(delta[Pool_counter::Waiter_sleeps] == 0);
+
+		// La tarea retenida se ejecuta para dejar el contador a 0.
+		pool.Schedule_task(&held);
+		CHECK(pool.Try_run_one());
+		CHECK(held_runs == 1);
 		CHECK(counter.pending.load() == 0);
 	}
 
@@ -573,8 +716,11 @@ int main()
 	Test_schedule_task_runs_inline_when_full();
 	Test_schedule_task_wakes_a_worker();
 	Test_try_run_one_prefers_own_slot_then_steals();
+	Test_try_run_one_finishes_stolen_range();
+	Test_try_run_one_leaves_older_tasks();
 	Test_try_run_one_with_nothing_to_do();
 	Test_park_waiter_returns_on_zero();
+	Test_park_waiter_does_not_sleep_with_queued_task();
 	Test_park_waiter_is_woken_by_last_task();
 
 	return Loom_test::Result("Test_pool_progress");

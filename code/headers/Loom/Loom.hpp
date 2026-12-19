@@ -13,3 +13,4 @@
 #include <Loom/detail/Cache_line.hpp>
 #include <Loom/detail/Spin_wait.hpp>
 #include <Loom/Parallel_algorithms.hpp>
+#include <Loom/detail/Range_task.hpp>

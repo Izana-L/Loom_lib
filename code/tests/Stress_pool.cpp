@@ -1,7 +1,9 @@
 #include "Check.hpp"
+#include <Loom/Parallel_algorithms.hpp>
 #include <Loom/Tasks_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
+#include <Loom/detail/Spin_wait.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +24,10 @@
 //    la tienen los dos.
 // 3. Apagado (A2): destruir el pool justo cuando los workers están girando o aparcando.
 // 4. Muchos hilos registrados enviando a la vez, con trabajo anidado (T3, G8).
+// 5. Rangos repartidos por mitades: las tareas de un rango las crean, en la reserva del grupo
+//    que lo envió, los hilos que lo van cortando, y quien trae a su deque un trozo de un rango
+//    ajeno lo tiene que terminar. Un fallo se ve como un índice perdido o repetido, como un
+//    cuelgue o, con linux-tsan, como una carrera en las casillas de la reserva.
 //
 // La semilla es fija; lo que cambia de una ejecución a otra es el entrelazado de los hilos.
 
@@ -335,6 +341,126 @@ namespace
 		CHECK(bad_rounds.load() == 0);
 	}
 
+	// ---- 5. Rangos repartidos por mitades ----
+
+	constexpr std::size_t max_flat_range = 300;
+	// Lado máximo de los rangos anidados: filas y columnas.
+	constexpr std::size_t max_nested_side = 24;
+	constexpr std::size_t range_cells = std::max(max_flat_range, max_nested_side * max_nested_side);
+
+	// Una ronda de un tipo elegido al azar; cada tipo recorre un camino distinto:
+	//  0. Submit_for_each y Wait: quien envía solo hace la bajada; el resto lo cortan los que
+	//     roban y el propio dueño en Wait.
+	//  1. Parallel_for con grano de 1 a 8: quien llama corta y ejecuta la primera hoja antes de
+	//     esperar, y las hojas tienen varios índices y resto.
+	//  2. Dos rangos y tareas sueltas en el mismo grupo antes de un Wait: las reservas y el
+	//     almacén del grupo conviven y se liberan juntos.
+	//  3. Anidados: cada fila del rango de fuera lanza y espera el rango de sus columnas, con
+	//     Submit_for_each o con Parallel_for, en el hilo donde caiga.
+	// Cada casilla tocada vale exactamente 1 al final y las demás siguen a 0. Devuelve si fue así.
+	bool Run_range_round(Thread_Pool& pool, Random& random, std::vector<int>& cells)
+	{
+		std::fill(cells.begin(), cells.end(), 0);
+		std::size_t used = 0;
+		switch (random() % 4)
+		{
+		case 0:
+		{
+			used = 1 + random() % max_flat_range;
+			const auto body = [&cells](std::size_t index) { ++cells[index]; };
+			Tasks_Group group(pool);
+			group.Submit_for_each(used, body);
+			Random_delay(random);
+			group.Wait();
+			break;
+		}
+		case 1:
+		{
+			used = 1 + random() % max_flat_range;
+			const std::size_t grain = 1 + random() % 8;
+			Loom::Parallel_for(pool, 0, used, grain, [&cells](std::size_t index) { ++cells[index]; });
+			break;
+		}
+		case 2:
+		{
+			used = random() % (max_flat_range + 1);
+			const std::size_t first_cut = used / 3;
+			const std::size_t second_cut = used - used / 3;
+			const auto head = [&cells](std::size_t index) { ++cells[index]; };
+			const auto tail = [&cells, second_cut](std::size_t index) { ++cells[second_cut + index]; };
+			Tasks_Group group(pool);
+			group.Submit_for_each(first_cut, head);
+			for (std::size_t index = first_cut; index < second_cut; ++index)
+				group.Submit([&cells, index] { ++cells[index]; });
+			group.Submit_for_each(used - second_cut, tail);
+			Random_delay(random);
+			group.Wait();
+			break;
+		}
+		default:
+		{
+			const std::size_t rows = 1 + random() % max_nested_side;
+			const std::size_t columns = 1 + random() % max_nested_side;
+			const std::size_t grain = 1 + random() % 4;
+			used = rows * columns;
+			const auto row_body = [&pool, &cells, columns, grain](std::size_t row) {
+				const auto cell_body = [&cells, row, columns](std::size_t column) { ++cells[row * columns + column]; };
+				if (row % 2 == 0)
+				{
+					Tasks_Group inner(pool);
+					inner.Submit_for_each(columns, cell_body);
+					inner.Wait();
+				}
+				else
+				{
+					Loom::Parallel_for(pool, 0, columns, grain, cell_body);
+				}
+			};
+			Tasks_Group group(pool);
+			group.Submit_for_each(rows, row_body);
+			group.Wait();
+			break;
+		}
+		}
+
+		std::size_t wrong_cells = 0;
+		for (std::size_t index = 0; index < cells.size(); ++index)
+			if (cells[index] != (index < used ? 1 : 0)) ++wrong_cells;
+		return wrong_cells == 0;
+	}
+
+	// Tres hilos registrados encadenan rondas de rango sobre el mismo pool. Los que esperan y
+	// los workers roban de todos, así que las mitades de un rango las cortan, y escriben sus
+	// casillas, hilos que no son su dueño. Con 0 workers solo avanzan los que esperan, robándose
+	// entre ellos; con capacidad 2 casi cada corte se ejecuta dentro de quien lo hace.
+	void Stress_ranges(unsigned workers, std::chrono::microseconds spin_budget, std::int64_t capacity, int rounds)
+	{
+		constexpr unsigned submitters = 3;
+		Loom::Pool_Config config = Config(workers, submitters, capacity);
+		config.spin_budget = spin_budget;
+		Thread_Pool pool(config);
+
+		std::atomic<unsigned> bad_rounds{0};
+		std::atomic<unsigned> ready{0};
+		std::vector<std::thread> threads;
+		for (unsigned thread = 0; thread < submitters; ++thread)
+		{
+			threads.emplace_back([&, thread] {
+				Thread_Registration registration(pool);
+				ready.fetch_add(1);
+				Spin_until([&ready] { return ready.load() == submitters; });
+
+				Random random(seed + 500 + 10 * workers + thread);
+				std::vector<int> cells(range_cells, 0);
+				for (int round = 0; round < rounds; ++round)
+					if (!Run_range_round(pool, random, cells)) bad_rounds.fetch_add(1);
+			});
+		}
+		for (std::thread& thread : threads) thread.join();
+
+		CHECK(bad_rounds.load() == 0);
+	}
+
 	void Report(const char* scenario, std::chrono::steady_clock::time_point start)
 	{
 		const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
@@ -378,6 +504,13 @@ int main()
 		for (const std::int64_t capacity : {std::int64_t{1024}, std::int64_t{2}})
 			Stress_concurrent_submitters(workers, capacity, 400);
 	Report("varios hilos registrados (T3, G8)", start);
+
+	start = std::chrono::steady_clock::now();
+	for (const unsigned workers : {0u, 1u, many})
+		for (const std::chrono::microseconds spin_budget : spin_budgets)
+			for (const std::int64_t capacity : {std::int64_t{1024}, std::int64_t{2}})
+				Stress_ranges(workers, spin_budget, capacity, 2000);
+	Report("rangos por mitades", start);
 
 	return Loom_test::Result("Stress_pool");
 }

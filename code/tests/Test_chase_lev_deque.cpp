@@ -22,10 +22,12 @@ namespace
 	static_assert(!std::is_copy_assignable_v<Deque>);
 	static_assert(!std::is_move_assignable_v<Deque>);
 
-	// Las tres operaciones no lanzan excepciones.
+	// Las operaciones no lanzan excepciones.
 	static_assert(noexcept(std::declval<Deque&>().Push(0)));
 	static_assert(noexcept(std::declval<Deque&>().Pop()));
 	static_assert(noexcept(std::declval<Deque&>().Steal()));
+	static_assert(noexcept(std::declval<const Deque&>().Bottom_mark()));
+	static_assert(noexcept(std::declval<Deque&>().Pop_above(0)));
 
 	// Vacía para el dueño y para un ladrón. Úsala solo donde se espera que lo esté: si no lo
 	// está, se lleva un elemento.
@@ -220,6 +222,97 @@ namespace
 		CHECK(Is_empty(deque));
 	}
 
+	// ---- La marca del dueño ----
+	// Bottom_mark apunta dónde acaba ahora la cola por el lado del dueño, y Pop_above saca,
+	// como Pop, solo lo que se ha metido después de la marca. Es lo que usa Try_run_one para
+	// terminar lo que una tarea robada empuja a su deque sin tocar lo que ya había.
+
+	// Lo de antes de la marca no sale por Pop_above, ni aunque no haya nada después. Lo de
+	// después sale del más reciente al más antiguo y, cuando se acaba, Pop_above devuelve vacío.
+	void Test_pop_above_takes_only_what_came_after_the_mark()
+	{
+		Deque deque(8);
+		CHECK(!deque.Pop_above(deque.Bottom_mark()));
+
+		CHECK(deque.Push(1));
+		CHECK(deque.Push(2));
+		const std::int64_t mark = deque.Bottom_mark();
+		CHECK(!deque.Pop_above(mark));
+
+		CHECK(deque.Push(3));
+		CHECK(deque.Push(4));
+		CHECK(deque.Pop_above(mark) == 4);
+		CHECK(deque.Pop_above(mark) == 3);
+		CHECK(!deque.Pop_above(mark));
+
+		// Lo de antes sigue ahí, en su orden.
+		CHECK(deque.Pop() == 2);
+		CHECK(deque.Pop() == 1);
+		CHECK(Is_empty(deque));
+	}
+
+	// La marca se puede tomar con la cola a medias: tras sacar uno por el lado del dueño, la
+	// marca queda justo encima de lo que queda.
+	void Test_mark_after_pop()
+	{
+		Deque deque(8);
+		CHECK(deque.Push(1));
+		CHECK(deque.Push(2));
+		CHECK(deque.Push(3));
+		CHECK(deque.Pop() == 3);
+
+		const std::int64_t mark = deque.Bottom_mark();
+		CHECK(deque.Push(4));
+		CHECK(deque.Pop_above(mark) == 4);
+		CHECK(!deque.Pop_above(mark));
+		CHECK(deque.Pop() == 2);
+		CHECK(deque.Pop() == 1);
+		CHECK(Is_empty(deque));
+	}
+
+	// Los ladrones sacan por el otro extremo: primero se llevan lo de antes de la marca, y
+	// Pop_above sigue sacando solo lo de después. En cada ronda los índices avanzan, así que con
+	// una cola pequeña la marca pasa muchas veces del tamaño del búfer.
+	void Test_pop_above_with_thieves()
+	{
+		Deque deque(4);
+		for (int round = 0; round < 1000; ++round)
+		{
+			const int base = round * 10;
+			CHECK(deque.Push(base + 1));
+			const std::int64_t mark = deque.Bottom_mark();
+			CHECK(deque.Push(base + 2));
+			CHECK(deque.Push(base + 3));
+
+			const auto stolen = deque.Steal();
+			CHECK(stolen.status == Steal_status::Stolen);
+			CHECK(stolen.value == base + 1);
+
+			CHECK(deque.Pop_above(mark) == base + 3);
+			CHECK(deque.Pop_above(mark) == base + 2);
+			CHECK(!deque.Pop_above(mark));
+			CHECK(Is_empty(deque));
+		}
+	}
+
+	// Si los ladrones se lo llevan todo, también lo de después de la marca, Pop_above devuelve
+	// vacío aunque el lado del dueño siga por encima de la marca, y la cola se puede seguir usando.
+	void Test_pop_above_when_thieves_took_everything()
+	{
+		Deque deque(4);
+		CHECK(deque.Push(1));
+		const std::int64_t mark = deque.Bottom_mark();
+		CHECK(deque.Push(2));
+
+		CHECK(deque.Steal().value == 1);
+		CHECK(deque.Steal().value == 2);
+		CHECK(!deque.Pop_above(mark));
+
+		CHECK(deque.Push(5));
+		CHECK(deque.Pop() == 5);
+		CHECK(Is_empty(deque));
+	}
+
 	// La cola es una plantilla: vale cualquier tipo que quepa en un atómico sin cerrojo.
 	void Test_other_types()
 	{
@@ -281,6 +374,10 @@ int main()
 	Test_capacity();
 	Test_full();
 	Test_wrap_around();
+	Test_pop_above_takes_only_what_came_after_the_mark();
+	Test_mark_after_pop();
+	Test_pop_above_with_thieves();
+	Test_pop_above_when_thieves_took_everything();
 	Test_other_types();
 	Test_invalid_capacity();
 	return Loom_test::Result("Test_chase_lev_deque");
