@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstddef>
@@ -25,6 +26,7 @@ namespace Loom
         unsigned max_external_threads = 4;
         std::int64_t min_deque_capacity = 1024;
         std::chrono::microseconds spin_budget{30};
+        unsigned leaves_per_thread = 8;
     };
     enum class Pool_counter : unsigned
     {
@@ -122,6 +124,10 @@ namespace Loom
         unsigned  Thread_index() const noexcept{ return Slot_index_of_this_thread();}
         unsigned Worker_count() const noexcept{return worker_count;}
         unsigned Thread_count() const noexcept{return slot_count;}
+        std::size_t Leaf_count( std::size_t count) const noexcept
+        {
+            return std::min(count,static_cast<std::size_t>(leaves_per_thread) * (static_cast<std::size_t>(worker_count) + 1));
+        }
         Pool_counters Counters() const noexcept;
         static bool Counters_enabled() noexcept;
 
@@ -203,6 +209,7 @@ namespace Loom
         const unsigned worker_count;
         const unsigned slot_count;
         const std::chrono::microseconds spin_budget;
+        const unsigned leaves_per_thread;
         std::vector<std::unique_ptr<Slot>> slots;
         std::atomic<bool> stopping{false};
         alignas(detail::cache_line_size) std::atomic<std::uint64_t> idle_worker_mask{0};

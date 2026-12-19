@@ -20,7 +20,12 @@
 namespace Loom
 {
 
-
+    namespace detail
+    {
+        template <typename Body>
+        void Parallel_for_leaves(Thread_Pool& pool, std::size_t begin, std::size_t count,
+                                 std::size_t leaves, const Body& body);
+    }
     class Tasks_Group
     {
 
@@ -53,19 +58,24 @@ public:
 	template <typename Body>
 	void Submit_for_each(std::size_t count, const Body&& body) = delete;
 	template <typename Body>
+	void Submit_for_each(std::size_t count, std::size_t grain, const Body&& body) =delete;
+
+	template <typename Body>
+	void Submit_for_each(std::size_t count, std::size_t grain, const Body& body) noexcept
+	{
+        Assert_owner_thread();
+        assert(grain >= 1 && "Submit_for_each with grain 0: every task needs at least one index; use 1 for one task per index");
+        if(count == 0) return;
+        const std::size_t leaves = (count -1) / grain +1;
+        Submit_leaves(count, leaves, body);
+	}
+	template <typename Body>
 	void Submit_for_each(std::size_t count, const Body& body) noexcept
 	{
         Assert_owner_thread();
         if(count == 0) return;
-        const std::size_t leaves = count;
-        detail::Range_header& header = Start_range(0, count, leaves, leaves, body);
-        const bool woken = detail::Push_right_halves<Body>(header, 0, leaves);
-
-        Task* first_leaf = new (detail::Range_slot(header, leaves - 1))
-            Task(detail::Range_task<Body>{&header, 0, 1}, group_counter);
-        pool.Push_task(first_leaf);
-
-        if (!woken) detail::Wake_for_leaves(header, leaves);
+        const std::size_t leaves = pool.Leaf_count(count);
+        Submit_leaves(count, leaves, body);
 	}
 	void Wait() noexcept
 	{
@@ -133,6 +143,7 @@ private:
         index -= inline_tasks;
         return task_blocks[index / tasks_per_block]->bytes + (index% tasks_per_block) * sizeof(Task);
     }
+
     template <typename Body>
     detail::Range_header& Start_range(std::size_t begin, std::size_t count, std::size_t leaves,
                                       std::size_t range_tasks, const Body& body) noexcept
@@ -145,7 +156,19 @@ private:
         return *header;
     }
     template <typename Body>
-    friend void Parallel_for(Thread_Pool& pool, std::size_t begin, std::size_t end, std::size_t grain, const Body& body);
+    void Submit_leaves (std::size_t count, std::size_t leaves, const Body& body) noexcept
+    {
+        detail::Range_header& header = Start_range(0, count, leaves, leaves, body);
+        const bool woken = detail::Push_right_halves<Body>(header, 0, leaves);
+
+        Task* first_leaf = new (detail::Range_slot(header, leaves - 1))
+            Task(detail::Range_task<Body>{&header, 0, 1}, group_counter);
+        pool.Push_task(first_leaf);
+
+        if (!woken) detail::Wake_for_leaves(header, leaves);
+    }
+    template <typename Body>
+    friend void detail::Parallel_for_leaves(Thread_Pool&, std::size_t, std::size_t, std::size_t, const Body&);
 	Loom::Thread_Pool& pool;
 	[[maybe_unused]] std::int32_t creation_depth{0};
 	std::vector<std::unique_ptr<Task_block>> task_blocks;
