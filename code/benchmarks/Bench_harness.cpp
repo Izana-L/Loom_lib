@@ -37,13 +37,15 @@ namespace Bench
 				"  --capacidad N        capacidad mínima de cada deque del pool (por defecto 1024)\n"
 				"  --giro N             µs que gira un hilo sin trabajo antes de dormir; 0 duerme enseguida\n"
 				"                       (por defecto %lld, el del pool)\n"
+				"  --hojas N            hojas por hilo cuando no se pasa grano: un rango de n índices se\n"
+				"                       parte en min(n, N × hilos) hojas (por defecto %u, el del pool)\n"
 				"  --escenario texto    solo los escenarios cuyo nombre contiene el texto\n"
 				"  --backend a,b        solo esos backends del pool (por defecto, todos; los nombres\n"
 				"                       salen con --lista). La referencia secuencial se mide siempre\n"
 				"  --csv ruta           escribe también los resultados en un CSV\n"
 				"  --lista              lista los escenarios y los backends, y termina\n"
 				"  --ayuda              muestra esta ayuda\n",
-				static_cast<long long>(Loom::Pool_Config{}.spin_budget.count()));
+				static_cast<long long>(Loom::Pool_Config{}.spin_budget.count()), Loom::Pool_Config{}.leaves_per_thread);
 		}
 
 		template <typename Number>
@@ -174,6 +176,7 @@ namespace Bench
 	{
 		Options options;
 		options.pool.spin_budget = Loom::Pool_Config{}.spin_budget;
+		options.pool.leaves_per_thread = Loom::Pool_Config{}.leaves_per_thread;
 		exit_code = 0;
 
 		const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
@@ -222,6 +225,10 @@ namespace Bench
 				std::int64_t microseconds = 0;
 				valid = Parse_number(value, microseconds) && microseconds >= 0;
 				if (valid) options.pool.spin_budget = std::chrono::microseconds(microseconds);
+			}
+			else if (argument == "--hojas")
+			{
+				valid = Parse_number(value, options.pool.leaves_per_thread) && options.pool.leaves_per_thread > 0;
 			}
 			else if (argument == "--escenario")
 			{
@@ -304,6 +311,7 @@ namespace Bench
 		std::printf("Repeticiones:      %u (+%u de calentamiento)\n", options.repetitions, options.warmup);
 		std::printf("Capacidad deque:   %lld\n", static_cast<long long>(options.pool.deque_capacity));
 		std::printf("Giro:              %lld µs\n", static_cast<long long>(options.pool.spin_budget.count()));
+		std::printf("Hojas por hilo:    %u\n", options.pool.leaves_per_thread);
 		std::printf("Hilos medidos:    ");
 		for (const unsigned threads : options.thread_counts) std::printf(" %u", threads);
 		std::printf("\n");

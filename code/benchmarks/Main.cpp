@@ -131,7 +131,7 @@ namespace
 	// tiempo con el que se calcula la aceleración. Al añadir un backend, añádelo aquí y en main.
 	std::array<std::string_view, 2> Pool_backends()
 	{
-		return {Bench::Loom_backend::Name(), Bench::Loom_split_backend::Name()};
+		return {Bench::Loom_backend::Name(), Bench::Loom_grain1_backend::Name()};
 	}
 
 	bool Is_pool_backend(std::string_view name)
@@ -198,8 +198,8 @@ int main(int argc, char** argv)
 	{
 		if (Wants_backend(*options, Bench::Loom_backend::Name()))
 			Run_backend<Bench::Loom_backend>(threads, false, *options, report);
-		if (Wants_backend(*options, Bench::Loom_split_backend::Name()))
-			Run_backend<Bench::Loom_split_backend>(threads, false, *options, report);
+		if (Wants_backend(*options, Bench::Loom_grain1_backend::Name()))
+			Run_backend<Bench::Loom_grain1_backend>(threads, false, *options, report);
 	}
 
 	return report.Finish();

@@ -25,7 +25,7 @@ namespace Loom
         assert(begin <= end && "Parallel_for with begin > end: end - begin would wrap around");
 
         const std::size_t count = end - begin;
-        const std::size_t leaves = pool.Leaf_count(count)
+        const std::size_t leaves = pool.Leaf_count(count);
         detail::Parallel_for_leaves(pool, begin, count, leaves, body);
     }
     namespace detail

@@ -510,7 +510,8 @@ namespace
 	}
 
 	// Quien trae trabajo a su deque lo termina. Dos hilos registrados y 0 workers. El otro hilo
-	// envía un rango de 8 índices y no hace nada más hasta que se le avisa: en su deque quedan,
+	// envía un rango de 8 índices con grano 1 (una hoja por índice: lo que se prueba es la
+	// bajada, no la regla de hojas) y no hace nada más hasta que se le avisa: en su deque quedan,
 	// de lo más antiguo a lo más nuevo, [4,8), [2,4), [1,2) y [0,1). El principal, con su deque
 	// vacío, llama una vez a Try_run_one: roba [4,8), la más antigua, empuja a su propio deque
 	// [6,8) y [5,6) y ejecuta el índice 4. Antes de volver tiene que sacar y ejecutar lo que ha
@@ -536,7 +537,7 @@ namespace
 				runs[index].fetch_add(1);
 			};
 			Tasks_Group group(pool);
-			group.Submit_for_each(count, body);
+			group.Submit_for_each(count, 1, body);
 			submitted.store(true);
 			Spin_until([&may_wait] { return may_wait.load(); });
 			group.Wait();
@@ -567,8 +568,8 @@ namespace
 	}
 
 	// Lo que ya había en el deque antes de la marca no se toca. Con 0 workers, el principal
-	// deja en su deque una tarea suelta y después un rango de 4 índices: de lo más antiguo a lo
-	// más nuevo quedan la suelta, [2,4), [1,2) y [0,1). Cada Try_run_one saca lo más nuevo y
+	// deja en su deque una tarea suelta y después un rango de 4 índices con grano 1 (una hoja
+	// por índice): de lo más antiguo a lo más nuevo quedan la suelta, [2,4), [1,2) y [0,1). Cada Try_run_one saca lo más nuevo y
 	// termina lo que eso empuja, y nada más: el primero ejecuta el índice 0, el segundo el 1, el
 	// tercero [2,4), que empuja [3,4) y lo ejecuta antes de volver, y solo el cuarto la suelta.
 	void Test_try_run_one_leaves_older_tasks()
@@ -581,7 +582,7 @@ namespace
 		const auto body = [&runs](std::size_t index) { ++runs[index]; };
 		Tasks_Group group(pool);
 		group.Submit([&loose_runs] { ++loose_runs; });
-		group.Submit_for_each(runs.size(), body);
+		group.Submit_for_each(runs.size(), 1, body);
 
 		CHECK(pool.Try_run_one());
 		CHECK(runs == std::array<int, 4>{1, 0, 0, 0});

@@ -40,7 +40,8 @@ namespace Loom
     // ---- Construction and destruction ----
     Thread_Pool::Thread_Pool(const Pool_Config& config):worker_count(Resolve_worker_count(config.requested_worker_count))
                                                                      ,slot_count(worker_count + config.max_external_threads)
-                                                                     ,spin_budget(config.spin_budget), leaves_per_thread(config.leaves_per_thread)
+                                                                     ,spin_budget(config.spin_budget)
+                                                                     ,leaves_per_thread(config.leaves_per_thread)
     {
         assert(config.spin_budget >= std::chrono::microseconds::zero()
             && "Pool_Config::spin_budget is negative: use 0 to park as soon as there is nothing to do");

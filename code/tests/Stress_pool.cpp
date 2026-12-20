@@ -26,8 +26,9 @@
 // 4. Muchos hilos registrados enviando a la vez, con trabajo anidado (T3, G8).
 // 5. Rangos repartidos por mitades: las tareas de un rango las crean, en la reserva del grupo
 //    que lo envió, los hilos que lo van cortando, y quien trae a su deque un trozo de un rango
-//    ajeno lo tiene que terminar. Un fallo se ve como un índice perdido o repetido, como un
-//    cuelgue o, con linux-tsan, como una carrera en las casillas de la reserva.
+//    ajeno lo tiene que terminar. Cada rango usa la regla automática de hojas o un grano al
+//    azar. Un fallo se ve como un índice perdido o repetido, como un cuelgue o, con linux-tsan,
+//    como una carrera en las casillas de la reserva.
 //
 // La semilla es fija; lo que cambia de una ejecución a otra es el entrelazado de los hilos.
 
@@ -348,16 +349,40 @@ namespace
 	constexpr std::size_t max_nested_side = 24;
 	constexpr std::size_t range_cells = std::max(max_flat_range, max_nested_side * max_nested_side);
 
+	// Cada rango elige al azar entre la regla automática del pool (grano 0 aquí) y un grano de
+	// 1 a max_grain, para que las dos entradas de Submit_for_each y de Parallel_for pasen por
+	// todos los caminos. Con 0 workers la regla automática da 8 hojas como mucho; con varios
+	// workers, más.
+	std::size_t Random_grain(Random& random, std::size_t max_grain)
+	{
+		return random() % 2 == 0 ? 0 : 1 + random() % max_grain;
+	}
+
+	template <typename Body>
+	void Submit_range(Tasks_Group& group, std::size_t count, std::size_t grain, const Body& body)
+	{
+		if (grain == 0) group.Submit_for_each(count, body);
+		else group.Submit_for_each(count, grain, body);
+	}
+
+	template <typename Body>
+	void Parallel_for_range(Thread_Pool& pool, std::size_t count, std::size_t grain, const Body& body)
+	{
+		if (grain == 0) Loom::Parallel_for(pool, 0, count, body);
+		else Loom::Parallel_for(pool, 0, count, grain, body);
+	}
+
 	// Una ronda de un tipo elegido al azar; cada tipo recorre un camino distinto:
 	//  0. Submit_for_each y Wait: quien envía solo hace la bajada; el resto lo cortan los que
 	//     roban y el propio dueño en Wait.
-	//  1. Parallel_for con grano de 1 a 8: quien llama corta y ejecuta la primera hoja antes de
-	//     esperar, y las hojas tienen varios índices y resto.
+	//  1. Parallel_for: quien llama corta y ejecuta la primera hoja antes de esperar, y las
+	//     hojas tienen varios índices y resto.
 	//  2. Dos rangos y tareas sueltas en el mismo grupo antes de un Wait: las reservas y el
 	//     almacén del grupo conviven y se liberan juntos.
 	//  3. Anidados: cada fila del rango de fuera lanza y espera el rango de sus columnas, con
 	//     Submit_for_each o con Parallel_for, en el hilo donde caiga.
-	// Cada casilla tocada vale exactamente 1 al final y las demás siguen a 0. Devuelve si fue así.
+	// Cada rango usa la regla automática o un grano al azar (Random_grain). Cada casilla tocada
+	// vale exactamente 1 al final y las demás siguen a 0. Devuelve si fue así.
 	bool Run_range_round(Thread_Pool& pool, Random& random, std::vector<int>& cells)
 	{
 		std::fill(cells.begin(), cells.end(), 0);
@@ -367,9 +392,10 @@ namespace
 		case 0:
 		{
 			used = 1 + random() % max_flat_range;
+			const std::size_t grain = Random_grain(random, 8);
 			const auto body = [&cells](std::size_t index) { ++cells[index]; };
 			Tasks_Group group(pool);
-			group.Submit_for_each(used, body);
+			Submit_range(group, used, grain, body);
 			Random_delay(random);
 			group.Wait();
 			break;
@@ -377,8 +403,8 @@ namespace
 		case 1:
 		{
 			used = 1 + random() % max_flat_range;
-			const std::size_t grain = 1 + random() % 8;
-			Loom::Parallel_for(pool, 0, used, grain, [&cells](std::size_t index) { ++cells[index]; });
+			const std::size_t grain = Random_grain(random, 8);
+			Parallel_for_range(pool, used, grain, [&cells](std::size_t index) { ++cells[index]; });
 			break;
 		}
 		case 2:
@@ -386,13 +412,15 @@ namespace
 			used = random() % (max_flat_range + 1);
 			const std::size_t first_cut = used / 3;
 			const std::size_t second_cut = used - used / 3;
+			const std::size_t head_grain = Random_grain(random, 8);
+			const std::size_t tail_grain = Random_grain(random, 8);
 			const auto head = [&cells](std::size_t index) { ++cells[index]; };
 			const auto tail = [&cells, second_cut](std::size_t index) { ++cells[second_cut + index]; };
 			Tasks_Group group(pool);
-			group.Submit_for_each(first_cut, head);
+			Submit_range(group, first_cut, head_grain, head);
 			for (std::size_t index = first_cut; index < second_cut; ++index)
 				group.Submit([&cells, index] { ++cells[index]; });
-			group.Submit_for_each(used - second_cut, tail);
+			Submit_range(group, used - second_cut, tail_grain, tail);
 			Random_delay(random);
 			group.Wait();
 			break;
@@ -401,23 +429,25 @@ namespace
 		{
 			const std::size_t rows = 1 + random() % max_nested_side;
 			const std::size_t columns = 1 + random() % max_nested_side;
-			const std::size_t grain = 1 + random() % 4;
+			// El hilo que ejecuta una fila no puede usar random: se elige todo aquí.
+			const std::size_t row_grain = Random_grain(random, 4);
+			const std::size_t column_grain = Random_grain(random, 4);
 			used = rows * columns;
-			const auto row_body = [&pool, &cells, columns, grain](std::size_t row) {
+			const auto row_body = [&pool, &cells, columns, column_grain](std::size_t row) {
 				const auto cell_body = [&cells, row, columns](std::size_t column) { ++cells[row * columns + column]; };
 				if (row % 2 == 0)
 				{
 					Tasks_Group inner(pool);
-					inner.Submit_for_each(columns, cell_body);
+					Submit_range(inner, columns, column_grain, cell_body);
 					inner.Wait();
 				}
 				else
 				{
-					Loom::Parallel_for(pool, 0, columns, grain, cell_body);
+					Parallel_for_range(pool, columns, column_grain, cell_body);
 				}
 			};
 			Tasks_Group group(pool);
-			group.Submit_for_each(rows, row_body);
+			Submit_range(group, rows, row_grain, row_body);
 			group.Wait();
 			break;
 		}

@@ -3,6 +3,7 @@
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -33,14 +34,43 @@ namespace
 	const std::chrono::microseconds no_spin{0};
 	const std::chrono::microseconds default_spin = Loom::Pool_Config{}.spin_budget;
 
+	// Hojas por hilo de la regla automática (Pool_Config::leaves_per_thread).
+	constexpr unsigned default_leaves = Loom::Pool_Config{}.leaves_per_thread;
+
 	Loom::Pool_Config Config(Worker_count workers, std::int64_t capacity = default_capacity,
-							 std::chrono::microseconds spin_budget = default_spin)
+							 std::chrono::microseconds spin_budget = default_spin,
+							 unsigned leaves_per_thread = default_leaves)
 	{
 		Loom::Pool_Config config;
 		config.requested_worker_count = workers;
 		config.min_deque_capacity = capacity;
 		config.spin_budget = spin_budget;
+		config.leaves_per_thread = leaves_per_thread;
 		return config;
+	}
+
+	// Sin grano (automatic), el pool decide cuántas hojas; con grano, manda quien llama.
+	using Grain = std::optional<std::size_t>;
+	constexpr Grain automatic = std::nullopt;
+
+	template <typename Body>
+	void Submit_range(Tasks_Group& group, std::size_t count, Grain grain, const Body& body)
+	{
+		if (grain) group.Submit_for_each(count, *grain, body);
+		else group.Submit_for_each(count, body);
+	}
+
+	// Hojas de un rango de count índices con grano: count / grain redondeando hacia arriba.
+	std::size_t Leaves_for_grain(std::size_t count, std::size_t grain)
+	{
+		return count == 0 ? 0 : (count - 1) / grain + 1;
+	}
+
+	// Primer índice de la hoja leaf cuando count índices se parten en leaves hojas iguales: las
+	// count % leaves primeras llevan un índice más. Con leaf == leaves da count.
+	std::size_t Leaf_begin(std::size_t count, std::size_t leaves, std::size_t leaf)
+	{
+		return leaf * (count / leaves) + std::min(leaf, count % leaves);
 	}
 
 	bool All_equal(const std::vector<int>& slots, std::size_t first, std::size_t last, int expected)
@@ -77,6 +107,18 @@ namespace
 	static_assert(!Accepts_body<Empty_body>);
 	static_assert(!Accepts_body<const Empty_body>);
 	static_assert(!Accepts_body<Empty_body&&>);
+	// Lo mismo con grano.
+	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_for_each(std::size_t{1}, std::size_t{1},
+																		std::declval<const Empty_body&>())));
+	template <typename Body>
+	concept Accepts_body_with_grain = requires(Tasks_Group& group) {
+		group.Submit_for_each(std::size_t{1}, std::size_t{1}, std::declval<Body>());
+	};
+	static_assert(Accepts_body_with_grain<Empty_body&>);
+	static_assert(Accepts_body_with_grain<const Empty_body&>);
+	static_assert(!Accepts_body_with_grain<Empty_body>);
+	static_assert(!Accepts_body_with_grain<const Empty_body>);
+	static_assert(!Accepts_body_with_grain<Empty_body&&>);
 
 	// ---- Esperar ----
 
@@ -370,12 +412,17 @@ namespace
 	}
 
 	// ---- Submit_for_each ----
+	//
+	// Sin grano, el pool decide: min(N, leaves_per_thread × (workers + 1)) hojas. Con grano,
+	// N / grain redondeando hacia arriba, sin tope. Cada hoja es una tarea, también la primera.
 
-	// Cada índice de 0 a count − 1 se ejecuta una vez y ninguno de fuera. Los tamaños rozan los
-	// bordes del reparto por mitades: 0 (no llama al cuerpo ni reserva nada), 1 (una hoja, sin
-	// cortes), 2 (un corte), 3 y 5 (mitades desiguales), potencias de dos y sus vecinos (4, 63,
-	// 64, 67, 68, 69) y rangos con muchos niveles de cortes (200 y 1000). El cuerpo vive hasta
-	// Wait: las tareas lo usan por referencia.
+	// Cada índice de 0 a count − 1 se ejecuta una vez y ninguno de fuera. Con grano 1 cada índice
+	// es una hoja y los tamaños rozan los bordes del reparto por mitades: 0 (no llama al cuerpo
+	// ni reserva nada), 1 (una hoja, sin cortes), 2 (un corte), 3 y 5 (mitades desiguales),
+	// potencias de dos y sus vecinos (4, 63, 64, 67, 68, 69) y rangos con muchos niveles de
+	// cortes (200 y 1000). Con grano 7 las hojas llevan varios índices y resto; sin grano, los
+	// rangos pequeños tienen una hoja por índice y los grandes, hojas de varios. El cuerpo vive
+	// hasta Wait: las tareas lo usan por referencia.
 	void Test_for_each_every_index_once(Worker_count workers, std::int64_t capacity)
 	{
 		constexpr std::size_t counts[] = {0, 1, 2, 3, 4, 5, 63, 64, 67, 68, 69, 200, 1000};
@@ -387,15 +434,18 @@ namespace
 		std::vector<int> slots(max_count + 1, 0);
 		const auto body = [&slots](std::size_t index) { ++slots[index]; };
 		std::size_t failed_counts = 0;
-		for (const std::size_t count : counts)
+		for (const Grain grain : {automatic, Grain{1}, Grain{7}})
 		{
-			for (int& slot : slots) slot = 0;
-			Tasks_Group group(pool);
-			group.Submit_for_each(count, body);
-			group.Wait();
+			for (const std::size_t count : counts)
+			{
+				for (int& slot : slots) slot = 0;
+				Tasks_Group group(pool);
+				Submit_range(group, count, grain, body);
+				group.Wait();
 
-			if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, slots.size(), 0))
-				++failed_counts;
+				if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, slots.size(), 0))
+					++failed_counts;
+			}
 		}
 
 		CHECK(failed_counts == 0);
@@ -513,10 +563,10 @@ namespace
 		CHECK(All_equal(slots, 0, task_count, 1));
 	}
 
-	// Como Test_full_deque_runs_inline, pero con Submit_for_each: el único worker está ocupado
-	// y el deque tiene capacidad 2. Las dos primeras mitades de la bajada caben; desde la
-	// tercera, Push_task devuelve false y esa mitad, con todo lo que corta, se ejecuta dentro de
-	// Submit_for_each. Todas las casillas valen 1 igualmente.
+	// Como Test_full_deque_runs_inline, pero con Submit_for_each y grano 1 (1000 hojas): el único
+	// worker está ocupado y el deque tiene capacidad 2. Las dos primeras mitades de la bajada
+	// caben; desde la tercera, Push_task devuelve false y esa mitad, con todo lo que corta, se
+	// ejecuta dentro de Submit_for_each. Todas las casillas valen 1 igualmente.
 	void Test_for_each_full_deque_runs_inline()
 	{
 		constexpr std::size_t task_count = 1000;
@@ -545,7 +595,7 @@ namespace
 			if (std::this_thread::get_id() == main_thread && inside_submit) ++inline_count;
 		};
 		inside_submit = true;
-		group.Submit_for_each(task_count, body);
+		group.Submit_for_each(task_count, 1, body);
 		inside_submit = false;
 		release_blocker.store(true);
 		group.Wait();
@@ -684,6 +734,138 @@ namespace
 
 		CHECK(rounds_with_shared_thread == 0);
 	}
+
+	// ---- Grano automático ----
+
+	// Cuántas tareas envía un rango. Sin grano, una por hoja: min(N, leaves_per_thread ×
+	// (workers + 1)), con leaves_per_thread 1, 8 y uno mayor que cualquier N (una hoja por
+	// índice). Con grano, N / grain redondeando hacia arriba, sin tope: con grano 1 hay N tareas
+	// aunque la regla automática diera una sola hoja. Es la única carga del pool, así que tras
+	// Wait Executed_tasks ha subido exactamente en las tareas del rango (S6). Leaf_count, la
+	// consulta pública, da las mismas hojas. Cada índice corre una vez.
+	//
+	// Necesita los contadores para contar tareas; sin ellos solo comprueba los índices.
+	void Test_for_each_task_count(Worker_count workers)
+	{
+		constexpr std::size_t counts[] = {0, 1, 10, 24, 25, 100, 1000};
+		constexpr std::size_t max_count = 1000;
+		const bool counters = Loom::Thread_Pool::Counters_enabled();
+
+		std::size_t wrong_leaf_count = 0;
+		std::size_t wrong_tasks = 0;
+		std::size_t wrong_indices = 0;
+		for (const unsigned leaves_per_thread : {1u, 8u, static_cast<unsigned>(max_count) + 1})
+		{
+			Loom::Thread_Pool pool(Config(workers, default_capacity, default_spin, leaves_per_thread));
+			Loom::Thread_Registration registration(pool);
+			const std::size_t threads = std::size_t{pool.Worker_count()} + 1;
+
+			std::vector<int> slots(max_count, 0);
+			const auto body = [&slots](std::size_t index) { ++slots[index]; };
+			for (const std::size_t count : counts)
+			{
+				const std::size_t automatic_leaves = std::min(count, leaves_per_thread * threads);
+				if (pool.Leaf_count(count) != automatic_leaves) ++wrong_leaf_count;
+
+				for (const Grain grain : {automatic, Grain{1}, Grain{3}, Grain{7}, Grain{count}, Grain{count + 5}})
+				{
+					// Con count 0, el grano count sería 0, que no vale.
+					if (grain && *grain == 0) continue;
+					const std::size_t expected = grain ? Leaves_for_grain(count, *grain) : automatic_leaves;
+
+					for (int& slot : slots) slot = 0;
+					const Loom::Pool_counters before = pool.Counters();
+					{
+						Tasks_Group group(pool);
+						Submit_range(group, count, grain, body);
+						group.Wait();
+					}
+					const Loom::Pool_counters delta = pool.Counters() - before;
+
+					if (counters && delta[Loom::Pool_counter::Executed_tasks] != expected) ++wrong_tasks;
+					if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, max_count, 0)) ++wrong_indices;
+				}
+			}
+		}
+
+		CHECK(wrong_leaf_count == 0);
+		CHECK(wrong_tasks == 0);
+		CHECK(wrong_indices == 0);
+	}
+
+	// Sin grano, cada índice una vez con N menor, igual y mayor que el número de hojas, y con
+	// resto. Con 0 workers y 8 hojas por hilo hay 8 hojas; con 2 workers, 24.
+	void Test_for_each_automatic_every_index_once(unsigned workers)
+	{
+		Loom::Thread_Pool pool(Config(workers, default_capacity, default_spin, 8));
+		Loom::Thread_Registration registration(pool);
+
+		const std::size_t leaves = 8 * (std::size_t{workers} + 1);
+		const std::size_t counts[] = {1, 10, leaves - 1, leaves, leaves + 1, 4 * leaves + 3, 1000};
+		constexpr std::size_t max_count = 1000;
+
+		std::vector<int> slots(max_count, 0);
+		const auto body = [&slots](std::size_t index) { ++slots[index]; };
+		std::size_t failed_counts = 0;
+		for (const std::size_t count : counts)
+		{
+			for (int& slot : slots) slot = 0;
+			Tasks_Group group(pool);
+			group.Submit_for_each(count, body);
+			group.Wait();
+
+			if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, max_count, 0)) ++failed_counts;
+		}
+
+		CHECK(failed_counts == 0);
+	}
+
+	// Cuántos índices ha ejecutado ya este hilo: la secuencia de un índice dice en qué orden
+	// corrió dentro de su hilo.
+	thread_local std::size_t sequence = 0;
+
+	// Los índices de una hoja corren seguidos, en orden y en un solo hilo. Cada índice apunta su
+	// hilo y su número de secuencia en ese hilo; dentro de cada hoja, cada índice tiene que
+	// tener el mismo hilo que el anterior y la secuencia siguiente. Los bordes de las hojas
+	// salen de N y del número de hojas: con grano, N / grain hacia arriba; sin él, Leaf_count.
+	// Cada casilla la escribe un solo hilo y se lee después de Wait.
+	void Test_for_each_leaf_runs_in_order_on_one_thread(Worker_count workers)
+	{
+		constexpr std::size_t count = 1000;
+
+		Loom::Thread_Pool pool(Config(workers));
+		Loom::Thread_Registration registration(pool);
+
+		std::vector<std::thread::id> thread_of(count);
+		std::vector<std::size_t> sequence_of(count, 0);
+		const auto body = [&thread_of, &sequence_of](std::size_t index) {
+			thread_of[index] = std::this_thread::get_id();
+			sequence_of[index] = sequence++;
+		};
+		std::size_t broken = 0;
+		std::size_t single_index_leaves = 0;
+		for (const Grain grain : {automatic, Grain{7}})
+		{
+			const std::size_t leaves = grain ? Leaves_for_grain(count, *grain) : pool.Leaf_count(count);
+			Tasks_Group group(pool);
+			Submit_range(group, count, grain, body);
+			group.Wait();
+
+			for (std::size_t leaf = 0; leaf < leaves; ++leaf)
+			{
+				const std::size_t first = Leaf_begin(count, leaves, leaf);
+				const std::size_t end = Leaf_begin(count, leaves, leaf + 1);
+				if (end - first < 2) ++single_index_leaves;
+				for (std::size_t index = first + 1; index < end; ++index)
+					if (thread_of[index] != thread_of[index - 1] || sequence_of[index] != sequence_of[index - 1] + 1)
+						++broken;
+			}
+		}
+
+		// Si todas las hojas fueran de un índice, la prueba no comprobaría nada.
+		CHECK(single_index_leaves == 0);
+		CHECK(broken == 0);
+	}
 }
 
 int main()
@@ -717,6 +899,13 @@ int main()
 		for (const unsigned workers : {1u, 2u, 3u})
 			Test_for_each_wakes_sleeping_workers(workers, spin_budget);
 	}
+	for (const Worker_count workers : {Worker_count{0u}, Worker_count{2u}, default_workers})
+	{
+		Test_for_each_task_count(workers);
+		Test_for_each_leaf_runs_in_order_on_one_thread(workers);
+	}
+	for (const unsigned workers : {0u, 2u})
+		Test_for_each_automatic_every_index_once(workers);
 
 	return Loom_test::Result("Test_tasks_group");
 }

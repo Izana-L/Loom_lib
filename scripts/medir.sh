@@ -31,7 +31,7 @@ DIR_CONT="$RAIZ/projects/out/build/linux-release-contadores"
 BIN_BASE="$DIR_BASE/Loom_bench"
 BIN_CONT="$DIR_CONT/Loom_bench"
 ESCENARIOS=(vacias trozos_128 trozos_1024 trozos_8192 grandes desiguales recursivo frames)
-BACKENDS=(loom loom_mitades)   # backends del pool de Loom_bench (Loom_bench --lista)
+BACKENDS=(loom loom_grano1)    # backends del pool de Loom_bench (Loom_bench --lista)
 TODAS_LAS_FASES=(latencia real capacidad homogeneo hibrido smt l3 contadores perfstat carga)
 MAX_HILOS_BANCO=65   # Loom_bench admite como mucho 64 workers más el hilo del banco
 

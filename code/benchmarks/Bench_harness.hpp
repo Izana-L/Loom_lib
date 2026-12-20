@@ -23,6 +23,7 @@ namespace Bench
 	{
 		std::int64_t deque_capacity = 1024;       // Pool_Config::min_deque_capacity
 		std::chrono::microseconds spin_budget{};  // Pool_Config::spin_budget; sin --giro, el del pool
+		unsigned leaves_per_thread = 0;           // Pool_Config::leaves_per_thread; sin --hojas, el del pool
 	};
 
 	struct Options

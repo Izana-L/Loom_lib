@@ -8,8 +8,10 @@
 //   static const char* Name();
 //   template <typename Body> void Fork_join(std::size_t count, const Body& body);
 //
-// Fork_join ejecuta body(0) … body(count − 1), cada una como una tarea, y vuelve cuando han
-// terminado todas. Tiene que poder llamarse desde dentro de una tarea (escenario «recursivo»).
+// Fork_join ejecuta body(0) … body(count − 1) y vuelve cuando han terminado todas. En el banco
+// cada body(i) es una «tarea» (la columna ns/tarea divide entre ellas); cuántas tareas del pool
+// hacen falta para ejecutarlas lo decide cada backend. Tiene que poder llamarse desde dentro de
+// una tarea (escenario «recursivo»).
 // threads es el número de hilos que ejecutan tareas, contando el que llama a Fork_join.
 // settings son los ajustes del pool pedidos en la línea de órdenes (Bench_harness.hpp); un
 // backend que no es Loom puede ignorarlos.
@@ -58,8 +60,9 @@ namespace Bench
 		}
 		static const char* Name() noexcept { return "loom"; }
 
-		// Un grupo por llamada, como lo usaría un sistema del motor: enviar y esperar.
-		// Cada tarea guarda la dirección del cuerpo y su índice (16 bytes).
+		// Un grupo por llamada, como lo usaría un sistema del motor: enviar y esperar, sin grano.
+		// El pool decide cuántas hojas: como mucho leaves_per_thread × hilos tareas (y casillas
+		// de 64 bytes) por llamada, cada una con varios índices seguidos si count es mayor.
 		template <typename Body>
 		void Fork_join(std::size_t count, const Body& body)
 		{
@@ -78,6 +81,7 @@ namespace Bench
 			config.max_external_threads = 1;
 			config.min_deque_capacity = settings.deque_capacity;
 			config.spin_budget = settings.spin_budget;
+			config.leaves_per_thread = settings.leaves_per_thread;
 			return config;
 		}
 
@@ -85,16 +89,20 @@ namespace Bench
 		Loom::Thread_Pool pool;
 		Loom::Thread_Registration registration;
 	};
-	class Loom_split_backend : public Loom_backend
-		{
-		public:
-			using Loom_backend::Loom_backend;
-			static const char* Name() noexcept { return "loom_mitades"; }
 
-			template <typename Body>
-			void Fork_join(std::size_t count, const Body& body)
-			{
-				Loom::Parallel_for(pool, 0, count, 1, body);
-			}
-		};
+	// Loom con grano 1: una tarea por índice, repartidas por mitades con Parallel_for. Mantiene
+	// el coste por tarea del pool en «vacias» y sirve de referencia para ver lo que cuesta
+	// agrupar índices en «desiguales» y «grandes». Antes de la etapa 3 se llamaba loom_mitades.
+	class Loom_grain1_backend : public Loom_backend
+	{
+	public:
+		using Loom_backend::Loom_backend;
+		static const char* Name() noexcept { return "loom_grano1"; }
+
+		template <typename Body>
+		void Fork_join(std::size_t count, const Body& body)
+		{
+			Loom::Parallel_for(pool, 0, count, 1, body);
+		}
+	};
 }

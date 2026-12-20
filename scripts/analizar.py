@@ -31,6 +31,9 @@ VARIACION_ALTA = 10.0   # % entre rondas a partir del que no hay que fiarse
 # Backend del pool con el que se comparan los demás (sección 2d). Las carpetas anteriores a
 # --backend solo tienen este.
 BASE = "loom"
+# Nombre que tenía loom_grano1 (Parallel_for con grano 1) antes del grano automático (etapa 3).
+# No se renombra al leer: solo los datos de la etapa 2 equivalen a loom_grano1.
+ANTIGUO_GRANO1 = "loom_mitades"
 DISPERSION_ALTA = 25.0  # % (máx − mín) / mediana dentro de una medida
 
 
@@ -125,6 +128,7 @@ class Analisis:
         self.rondas = self.leer_rondas()
         self.backends = self.detectar_backends()
         self.varios = len(self.backends) > 1
+        self.revisar_backends_antiguos()
 
     def detectar_backends(self):
         """Backends del pool que hay en la carpeta: en los CSV y en las subcarpetas de perfstat
@@ -139,6 +143,21 @@ class Analisis:
             if d.is_dir():
                 nombres |= {sub.name for sub in d.iterdir() if sub.is_dir()}
         return ordenar_backends(nombres or {BASE})
+
+    def revisar_backends_antiguos(self):
+        """Antes del grano automático (etapa 3), `loom` enviaba una tarea por índice y
+        `loom_grano1` se llamaba `loom_mitades`. Esas carpetas no se comparan con las nuevas."""
+        if ANTIGUO_GRANO1 in self.backends:
+            self.avisos.append(
+                f"Carpeta anterior al grano automático (etapa 3): aquí `{BASE}` envía una tarea por índice, "
+                f"no agrupa índices en hojas como el `{BASE}` de ahora; no compares su `{BASE}` con el de "
+                f"carpetas nuevas. `{ANTIGUO_GRANO1}` es el nombre antiguo de `loom_grano1` (Parallel_for con "
+                "grano 1): si la carpeta es de la etapa 2 (reparto por mitades con un contador) equivale a "
+                "`loom_grano1`; si es anterior, cada corte creaba un grupo y lo esperaba, y no equivale.")
+        elif self.rondas and set().union(*(backends_en(filas) for filas in self.rondas)) == {BASE}:
+            self.avisos.append(
+                f"Solo hay `{BASE}`: parece una carpeta anterior a --backend, y entonces `{BASE}` envía una "
+                f"tarea por índice; no la compares con el `{BASE}` de ahora, que agrupa índices en hojas.")
 
     def sufijo(self, backend):
         """« · backend» en títulos y avisos, solo si hay más de un backend."""
@@ -579,7 +598,10 @@ class Analisis:
             )
             por_backend(
                 "2c. Coste por tarea (ns)",
-                "Tiempo por tarea cuando las tareas casi no hacen nada: es el coste del pool.",
+                "Tiempo por tarea cuando las tareas casi no hacen nada: es el coste del pool. Aquí una tarea "
+                "es un índice de Fork_join: `loom_grano1` envía una tarea del pool por índice y da lo que "
+                "cuesta cada una; `loom` sin grano (desde la etapa 3) agrupa índices en hojas y da lo que "
+                "cuesta cada índice.",
                 self.tabla_coste_por_tarea,
             )
             for otro in self.backends:
