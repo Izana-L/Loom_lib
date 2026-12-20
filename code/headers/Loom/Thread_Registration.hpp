@@ -20,10 +20,10 @@ namespace  Loom
         // after every Group that submitted from this thread has finished waiting, and
         // before the pool is destroyed. Neither copyable nor movable: a registration
         // belongs to one thread.
-        [[nodiscard]] explicit Thread_Registration(Thread_Pool& _pool) noexcept: pool(_pool),participant_index(pool.Register_current_thread())
+        [[nodiscard]] explicit Thread_Registration(Thread_Pool& _pool) noexcept: pool(_pool),slot_index(pool.Register_current_thread())
     	{
 
-    		if ( participant_index == detail::no_participant ) [[unlikely]]
+    		if ( slot_index == detail::no_slot ) [[unlikely]]
     		{
                 std::fputs("Loom: no free external slot in the Thread_Pool\n", stderr);
                 std::terminate();
@@ -31,7 +31,7 @@ namespace  Loom
     	}
     	~Thread_Registration()
     	{
-    	    assert(pool.Slot_index_of_this_thread() == participant_index && "Thread_Registration destroyed on a different thread from the one that created it");
+    	    assert(pool.Slot_index_of_this_thread() == slot_index && "Thread_Registration destroyed on a different thread from the one that created it");
     		pool.Unregister_current_thread();
     	}
 
@@ -43,6 +43,6 @@ namespace  Loom
         // pool must be declared before participant_index: participant_index is
         // initialized by calling pool.Register_current_thread().
         Thread_Pool& pool;
-        const unsigned participant_index;
+        const unsigned slot_index;
     };
 }

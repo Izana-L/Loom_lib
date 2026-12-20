@@ -1,8 +1,8 @@
 #include "Check.hpp"
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
-#include <Loom/detail/Spin_wait.hpp>
+#include <Loom/detail/Spin_Wait.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -20,9 +20,9 @@
 
 namespace
 {
-	using Loom::Pool_counter;
-	using Loom::Pool_counters;
-	using Loom::Tasks_Group;
+	using Loom::Pool_Event;
+	using Loom::Pool_Counters;
+	using Loom::Task_Group;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
 
@@ -35,16 +35,16 @@ namespace
 		return config;
 	}
 
-	bool All_zero(const Pool_counters& counters)
+	bool All_zero(const Pool_Counters& counters)
 	{
 		for (const std::uint64_t value : counters.values)
 			if (value != 0) return false;
 		return true;
 	}
 
-	bool None_went_back(const Pool_counters& before, const Pool_counters& after)
+	bool None_went_back(const Pool_Counters& before, const Pool_Counters& after)
 	{
-		for (std::size_t index = 0; index < Loom::pool_counter_count; ++index)
+		for (std::size_t index = 0; index < Loom::pool_event_count; ++index)
 			if (after.values[index] < before.values[index]) return false;
 		return true;
 	}
@@ -66,7 +66,7 @@ namespace
 		Thread_Pool pool(Config(2));
 		{
 			Thread_Registration registration(pool);
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (int task = 0; task < 100; ++task)
 				group.Submit([] {});
 			group.Wait();
@@ -87,8 +87,8 @@ namespace
 
 		bool inside_submit = false;
 		std::uint64_t ran_inside = 0;
-		const Pool_counters before = pool.Counters();
-		Tasks_Group group(pool);
+		const Pool_Counters before = pool.Counters();
+		Task_Group group(pool);
 		for (std::size_t task = 0; task < task_count; ++task)
 		{
 			inside_submit = true;
@@ -98,12 +98,12 @@ namespace
 			inside_submit = false;
 		}
 		group.Wait();
-		const Pool_counters after = pool.Counters();
-		const Pool_counters delta = after - before;
+		const Pool_Counters after = pool.Counters();
+		const Pool_Counters delta = after - before;
 
 		CHECK(None_went_back(before, after));
-		CHECK(delta[Pool_counter::Executed_tasks] == task_count);
-		CHECK(delta[Pool_counter::Executed_on_full_deque] == ran_inside);
+		CHECK(delta[Pool_Event::Executed_tasks] == task_count);
+		CHECK(delta[Pool_Event::Executed_on_full_deque] == ran_inside);
 		CHECK(ran_inside > 0);
 	}
 
@@ -118,29 +118,29 @@ namespace
 		Thread_Pool pool(Config(3));
 		Thread_Registration registration(pool);
 
-		Pool_counters previous = pool.Counters();
+		Pool_Counters previous = pool.Counters();
 		unsigned wrong_rounds = 0;
 		unsigned went_back = 0;
 		for (std::size_t round = 0; round < rounds; ++round)
 		{
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (std::size_t task = 0; task < task_count; ++task)
 				group.Submit([] {
 					for (int i = 0; i < 50; ++i) Loom::detail::Cpu_pause();
 				});
 			group.Wait();
 
-			const Pool_counters current = pool.Counters();
+			const Pool_Counters current = pool.Counters();
 			if (!None_went_back(previous, current))
 			{
 				++went_back;
 			}
 			else
 			{
-				const Pool_counters delta = current - previous;
+				const Pool_Counters delta = current - previous;
 				// Capacidad 1024 y 500 tareas: el deque nunca se llena.
-				if (delta[Pool_counter::Executed_tasks] != task_count) ++wrong_rounds;
-				if (delta[Pool_counter::Executed_on_full_deque] != 0) ++wrong_rounds;
+				if (delta[Pool_Event::Executed_tasks] != task_count) ++wrong_rounds;
+				if (delta[Pool_Event::Executed_on_full_deque] != 0) ++wrong_rounds;
 			}
 			previous = current;
 		}
@@ -157,7 +157,7 @@ namespace
 		constexpr unsigned thread_count = 3;
 		constexpr std::size_t task_count = 2000;
 		Thread_Pool pool(Config(2));
-		const Pool_counters before = pool.Counters();
+		const Pool_Counters before = pool.Counters();
 
 		std::atomic<unsigned> too_low{0};
 		std::vector<std::thread> threads;
@@ -165,19 +165,19 @@ namespace
 		{
 			threads.emplace_back([&] {
 				Thread_Registration registration(pool);
-				Tasks_Group group(pool);
+				Task_Group group(pool);
 				for (std::size_t task = 0; task < task_count; ++task)
 					group.Submit([] {});
 				group.Wait();
-				const Pool_counters delta = pool.Counters() - before;
-				if (delta[Pool_counter::Executed_tasks] < task_count) too_low.fetch_add(1);
+				const Pool_Counters delta = pool.Counters() - before;
+				if (delta[Pool_Event::Executed_tasks] < task_count) too_low.fetch_add(1);
 			});
 		}
 		for (std::thread& thread : threads) thread.join();
 
-		const Pool_counters delta = pool.Counters() - before;
+		const Pool_Counters delta = pool.Counters() - before;
 		CHECK(too_low.load() == 0);
-		CHECK(delta[Pool_counter::Executed_tasks] == thread_count * task_count);
+		CHECK(delta[Pool_Event::Executed_tasks] == thread_count * task_count);
 	}
 }
 

@@ -1,5 +1,5 @@
 #include "Check.hpp"
-#include <Loom/Parallel_algorithms.hpp>
+#include <Loom/Parallel_Algorithms.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
@@ -26,7 +26,7 @@
 
 namespace
 {
-	using Loom::Pool_counter;
+	using Loom::Pool_Event;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
 	using Worker_count = std::optional<unsigned>;
@@ -185,7 +185,7 @@ namespace
 		for (const std::size_t grain : {end - begin, end - begin + 1, std::numeric_limits<std::size_t>::max()})
 		{
 			order.clear();
-			const Loom::Pool_counters before = pool.Counters();
+			const Loom::Pool_Counters before = pool.Counters();
 			Loom::Parallel_for(pool, begin, end, grain, [&order, &on_other_thread, main_thread](std::size_t index) {
 				if (std::this_thread::get_id() != main_thread)
 				{
@@ -194,13 +194,13 @@ namespace
 				}
 				order.push_back(index);
 			});
-			const Loom::Pool_counters delta = pool.Counters() - before;
+			const Loom::Pool_Counters delta = pool.Counters() - before;
 
 			if (order.size() != end - begin) ++wrong_order;
 			for (std::size_t position = 0; position < order.size(); ++position)
 				if (order[position] != begin + position) ++wrong_order;
 			// Es la única carga del pool: si se hubiera enviado algo, se habría ejecutado aquí.
-			if (Thread_Pool::Counters_enabled()) CHECK(delta[Pool_counter::Executed_tasks] == 0);
+			if (Thread_Pool::Counters_enabled()) CHECK(delta[Pool_Event::Executed_tasks] == 0);
 		}
 
 		CHECK(on_other_thread.load() == 0);
@@ -391,9 +391,9 @@ namespace
 		{
 			Thread_Pool pool(Config(workers));
 			Thread_Registration registration(pool);
-			while (pool.Counters()[Pool_counter::Worker_sleeps] < workers) std::this_thread::yield();
+			while (pool.Counters()[Pool_Event::Worker_sleeps] < workers) std::this_thread::yield();
 
-			const Loom::Pool_counters before = pool.Counters();
+			const Loom::Pool_Counters before = pool.Counters();
 			const std::thread::id main_thread = std::this_thread::get_id();
 			bool first_index_on_caller = false;
 			std::uint64_t wakes_at_first_index = 0;
@@ -401,7 +401,7 @@ namespace
 				[&pool, &before, &first_index_on_caller, &wakes_at_first_index, main_thread](std::size_t index) {
 					if (index != 0) return;
 					first_index_on_caller = std::this_thread::get_id() == main_thread;
-					wakes_at_first_index = (pool.Counters() - before)[Pool_counter::Worker_wakes];
+					wakes_at_first_index = (pool.Counters() - before)[Pool_Event::Worker_wakes];
 				});
 
 			if (!first_index_on_caller) ++not_on_caller;
@@ -484,11 +484,11 @@ namespace
 					const std::size_t expected = leaves > 1 ? leaves - 1 : 0;
 
 					for (int& slot : slots) slot = 0;
-					const Loom::Pool_counters before = pool.Counters();
+					const Loom::Pool_Counters before = pool.Counters();
 					Parallel_for_with(pool, 0, count, grain, body);
-					const Loom::Pool_counters delta = pool.Counters() - before;
+					const Loom::Pool_Counters delta = pool.Counters() - before;
 
-					if (counters && delta[Pool_counter::Executed_tasks] != expected) ++wrong_tasks;
+					if (counters && delta[Pool_Event::Executed_tasks] != expected) ++wrong_tasks;
 					if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, max_count, 0)) ++wrong_indices;
 				}
 			}
@@ -528,7 +528,7 @@ namespace
 		unsigned first_leaf_elsewhere = 0;
 		for (const Grain grain : {automatic, Grain{7}})
 		{
-			const std::size_t leaves = grain ? Leaves_for_grain(count, *grain) : pool.Leaf_count(count);
+			const std::size_t leaves = grain ? Leaves_for_grain(count, *grain) : pool.Default_leaf_count(count);
 			Parallel_for_with(pool, begin, begin + count, grain, body);
 
 			for (std::size_t leaf = 0; leaf < leaves; ++leaf)

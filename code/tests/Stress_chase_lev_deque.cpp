@@ -27,7 +27,7 @@ namespace
 {
 	using Value = std::uint32_t;
 	using Deque = Loom::Chase_Lev_Deque<Value>;
-	using Loom::Steal_status;
+	using Loom::Steal_Status;
 
 	constexpr unsigned seed = 20261117;
 
@@ -141,14 +141,14 @@ namespace
 			ready.fetch_add(1);
 			for (;;)
 			{
-				const Deque::Steal_result result = deque.Steal();
-				if (result.status == Steal_status::Stolen)
+				const Deque::Steal_Result result = deque.Steal();
+				if (result.status == Steal_Status::Stolen)
 				{
 					Record(result.value);
 					++my_stolen;
 					continue;
 				}
-				if (result.status == Steal_status::Lost_race)
+				if (result.status == Steal_Status::Lost_race)
 				{
 					++my_lost_races;
 				}

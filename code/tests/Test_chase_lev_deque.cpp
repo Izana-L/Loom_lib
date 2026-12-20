@@ -14,7 +14,7 @@
 namespace
 {
 	using Deque = Loom::Chase_Lev_Deque<int>;
-	using Loom::Steal_status;
+	using Loom::Steal_Status;
 
 	// La cola no se copia ni se mueve: otros hilos guardan su dirección.
 	static_assert(!std::is_copy_constructible_v<Deque>);
@@ -33,14 +33,14 @@ namespace
 	// está, se lleva un elemento.
 	bool Is_empty(Deque& deque)
 	{
-		return !deque.Pop() && deque.Steal().status == Steal_status::Empty;
+		return !deque.Pop() && deque.Steal().status == Steal_Status::Empty;
 	}
 
 	void Test_new_deque_is_empty()
 	{
 		Deque deque(8);
 		CHECK(!deque.Pop());
-		CHECK(deque.Steal().status == Steal_status::Empty);
+		CHECK(deque.Steal().status == Steal_Status::Empty);
 	}
 
 	// Sacar de una cola vacía no puede dejar los índices movidos: lo que se meta después tiene
@@ -63,7 +63,7 @@ namespace
 		}
 		CHECK(deque.Push(8));
 		const auto stolen = deque.Steal();
-		CHECK(stolen.status == Steal_status::Stolen);
+		CHECK(stolen.status == Steal_Status::Stolen);
 		CHECK(stolen.value == 8);
 		CHECK(Is_empty(deque));
 	}
@@ -91,7 +91,7 @@ namespace
 		for (int expected = 1; expected <= 3; ++expected)
 		{
 			const auto stolen = deque.Steal();
-			CHECK(stolen.status == Steal_status::Stolen);
+			CHECK(stolen.status == Steal_Status::Stolen);
 			CHECK(stolen.value == expected);
 		}
 		CHECK(Is_empty(deque));
@@ -110,7 +110,7 @@ namespace
 			CHECK(deque.Push(base + 3));
 
 			const auto stolen = deque.Steal();
-			CHECK(stolen.status == Steal_status::Stolen);
+			CHECK(stolen.status == Steal_Status::Stolen);
 			CHECK(stolen.value == base + 1);
 
 			CHECK(deque.Pop() == base + 3);
@@ -133,7 +133,7 @@ namespace
 
 			CHECK(deque.Push(round));
 			const auto stolen = deque.Steal();
-			CHECK(stolen.status == Steal_status::Stolen);
+			CHECK(stolen.status == Steal_Status::Stolen);
 			CHECK(stolen.value == round);
 			CHECK(Is_empty(deque));
 		}
@@ -172,7 +172,7 @@ namespace
 
 		// Un ladrón se lleva el más antiguo.
 		const auto stolen = deque.Steal();
-		CHECK(stolen.status == Steal_status::Stolen);
+		CHECK(stolen.status == Steal_Status::Stolen);
 		CHECK(stolen.value == 0);
 		CHECK(deque.Push(capacity));
 		CHECK(!deque.Push(-1));
@@ -208,7 +208,7 @@ namespace
 			}
 			// Llena: sale el más antiguo y entra el nuevo.
 			const auto stolen = deque.Steal();
-			CHECK(stolen.status == Steal_status::Stolen);
+			CHECK(stolen.status == Steal_Status::Stolen);
 			CHECK(stolen.value == oldest);
 			++oldest;
 			CHECK(deque.Push(value));
@@ -285,7 +285,7 @@ namespace
 			CHECK(deque.Push(base + 3));
 
 			const auto stolen = deque.Steal();
-			CHECK(stolen.status == Steal_status::Stolen);
+			CHECK(stolen.status == Steal_Status::Stolen);
 			CHECK(stolen.value == base + 1);
 
 			CHECK(deque.Pop_above(mark) == base + 3);
@@ -322,7 +322,7 @@ namespace
 		CHECK(pointers.Push(&first));
 		CHECK(pointers.Push(&second));
 		const auto stolen = pointers.Steal();
-		CHECK(stolen.status == Steal_status::Stolen);
+		CHECK(stolen.status == Steal_Status::Stolen);
 		CHECK(stolen.value == &first);
 		CHECK(pointers.Pop() == &second);
 		CHECK(!pointers.Pop());

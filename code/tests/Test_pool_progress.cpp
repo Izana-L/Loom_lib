@@ -1,5 +1,5 @@
 #include "Check.hpp"
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
@@ -29,9 +29,9 @@ namespace
 {
 	using namespace std::chrono_literals;
 	using Loom::Group_counter;
-	using Loom::Pool_counter;
+	using Loom::Pool_Event;
 	using Loom::Task;
-	using Loom::Tasks_Group;
+	using Loom::Task_Group;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
 
@@ -83,7 +83,7 @@ namespace
 		std::atomic<int> blockers_finished{0};
 		std::atomic<int> others_done{0};
 
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		held_mutex.lock();
 		group.Submit([&] {
 			blockers_started.fetch_add(1);
@@ -128,10 +128,10 @@ namespace
 		for (int round = 0; round < rounds; ++round)
 		{
 			std::atomic<bool> parent_done{false};
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit([&parent_done] {
 				std::atomic<bool> child_done{false};
-				Tasks_Group child(*Thread_Pool::Pool_of_this_thread());
+				Task_Group child(*Thread_Pool::Pool_of_this_thread());
 				child.Submit([&child_done] { child_done.store(true); });
 				Spin_until([&child_done] { return child_done.load(); });
 				child.Wait();
@@ -154,14 +154,14 @@ namespace
 		constexpr int rounds = 200;
 		Thread_Pool pool(Config(1));
 		Thread_Registration registration(pool);
-		const Loom::Pool_counters before = pool.Counters();
+		const Loom::Pool_Counters before = pool.Counters();
 
 		int ran = 0;
 		for (int round = 0; round < rounds; ++round)
 		{
 			std::this_thread::sleep_for(round % 2 == 0 ? 2ms : 0ms);
 			std::atomic<bool> done{false};
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit([&done, &ran] {
 				++ran;
 				done.store(true);
@@ -173,8 +173,8 @@ namespace
 
 		// No es una garantía (cuánto gira un worker no está especificado), pero si el worker no
 		// ha aparcado nunca, la prueba no ha probado lo que quería.
-		const Loom::Pool_counters delta = pool.Counters() - before;
-		if (Thread_Pool::Counters_enabled() && delta[Pool_counter::Worker_sleeps] == 0)
+		const Loom::Pool_Counters delta = pool.Counters() - before;
+		if (Thread_Pool::Counters_enabled() && delta[Pool_Event::Worker_sleeps] == 0)
 			std::printf("Aviso: el worker no ha llegado a aparcar; la prueba de despertares no ha ejercitado nada\n");
 	}
 
@@ -193,7 +193,7 @@ namespace
 		{
 			std::this_thread::sleep_for(2ms);
 			done.store(0);
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (int task = 0; task < burst; ++task)
 			{
 				group.Submit([&done] {
@@ -240,7 +240,7 @@ namespace
 		if (state.can_see_sleep)
 		{
 			state.saw_owner_asleep = Spin_until_or_timeout(
-				[&state] { return state.pool->Counters()[Pool_counter::Waiter_sleeps] > state.sleeps_before; },
+				[&state] { return state.pool->Counters()[Pool_Event::Waiter_sleeps] > state.sleeps_before; },
 				5000ms);
 		}
 		else
@@ -258,7 +258,7 @@ namespace
 	{
 		Thread_Registration registration(*state.pool);
 		Spin_until([&state] { return state.owner_asleep.load(); });
-		Tasks_Group other_group(*state.pool);
+		Task_Group other_group(*state.pool);
 		if (state.can_see_sleep)
 		{
 			for (int task = 0; task < other_tasks; ++task)
@@ -284,12 +284,12 @@ namespace
 		Sleep_test_state state;
 		state.pool = &pool;
 		state.can_see_sleep = Thread_Pool::Counters_enabled();
-		state.sleeps_before = pool.Counters()[Pool_counter::Waiter_sleeps];
+		state.sleeps_before = pool.Counters()[Pool_Event::Waiter_sleeps];
 		state.owner_thread = std::this_thread::get_id();
 
 		std::thread other(Run_other_thread, std::ref(state), other_tasks);
 		{
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit([&state] { Run_long_task(state); });
 			Spin_until([&state] { return state.long_started.load(); });
 			group.Wait();
@@ -315,18 +315,18 @@ namespace
 	// a que el worker la coja y llama a Wait: Wait no tiene nada que ejecutar. La tarea no
 	// termina hasta que sube counter_to_see (o pasan 5 s) y, después, espera hold más.
 	// Devuelve cuánto han subido los contadores; saw dice si counter_to_see llegó a subir.
-	Loom::Pool_counters Wait_for_running_task(std::chrono::microseconds spin_budget, Pool_counter counter_to_see,
+	Loom::Pool_Counters Wait_for_running_task(std::chrono::microseconds spin_budget, Pool_Event counter_to_see,
 											  std::chrono::milliseconds hold, bool& saw)
 	{
 		Loom::Pool_Config config = Config(1);
 		config.spin_budget = spin_budget;
 		Thread_Pool pool(config);
 		Thread_Registration registration(pool);
-		const Loom::Pool_counters before = pool.Counters();
+		const Loom::Pool_Counters before = pool.Counters();
 
 		std::atomic<bool> started{false};
 		{
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit([&] {
 				started.store(true);
 				saw = Spin_until_or_timeout(
@@ -349,11 +349,11 @@ namespace
 			return;
 		}
 		bool saw_sleep = false;
-		const Loom::Pool_counters delta = Wait_for_running_task(0us, Pool_counter::Waiter_sleeps, 0ms, saw_sleep);
+		const Loom::Pool_Counters delta = Wait_for_running_task(0us, Pool_Event::Waiter_sleeps, 0ms, saw_sleep);
 		CHECK(saw_sleep);
-		CHECK(delta[Pool_counter::Waiter_spins] == 1);
-		CHECK(delta[Pool_counter::Waiter_sleeps] == 1);
-		CHECK(delta[Pool_counter::Waiter_wakes] == 1);
+		CHECK(delta[Pool_Event::Waiter_spins] == 1);
+		CHECK(delta[Pool_Event::Waiter_sleeps] == 1);
+		CHECK(delta[Pool_Event::Waiter_wakes] == 1);
 	}
 
 	// Con un presupuesto mucho mayor que lo que dura la tarea, Wait gira hasta que termina y
@@ -367,11 +367,11 @@ namespace
 			return;
 		}
 		bool saw_spin = false;
-		const Loom::Pool_counters delta = Wait_for_running_task(1min, Pool_counter::Waiter_spins, 5ms, saw_spin);
+		const Loom::Pool_counters delta = Wait_for_running_task(1min, Pool_Event::Waiter_spins, 5ms, saw_spin);
 		CHECK(saw_spin);
-		CHECK(delta[Pool_counter::Waiter_spins] == 1);
-		CHECK(delta[Pool_counter::Waiter_sleeps] == 0);
-		CHECK(delta[Pool_counter::Waiter_wakes] == 0);
+		CHECK(delta[Pool_Event::Waiter_spins] == 1);
+		CHECK(delta[Pool_Event::Waiter_sleeps] == 0);
+		CHECK(delta[Pool_Event::Waiter_wakes] == 0);
 	}
 
 	// ---- L1: Schedule_task ----
@@ -383,15 +383,15 @@ namespace
 		Thread_Pool pool(Config(0, 1));
 		Thread_Registration registration(pool);
 
-		Group_counter counter(pool.Thread_index());
+		Group_counter counter(pool.Current_slot_index());
 		int ran = 0;
 		Task task([&ran] { ++ran; }, counter);
 		counter.pending.fetch_add(1);
-		pool.Schedule_task(&task);
+		pool.Schedule(&task);
 		CHECK(ran == 0);
 		CHECK(counter.pending.load() == 1);
 
-		CHECK(pool.Try_run_one());
+		CHECK(pool.Try_run_task());
 		CHECK(ran == 1);
 		CHECK(counter.pending.load() == 0);
 	}
@@ -405,7 +405,7 @@ namespace
 		Thread_Pool pool(Config(0, 1, 2));
 		Thread_Registration registration(pool);
 
-		Group_counter counter(pool.Thread_index());
+		Group_counter counter(pool.Current_slot_index());
 		std::vector<int> ran(max_tasks, 0);
 		std::vector<std::unique_ptr<Task>> tasks;
 		bool ran_inline = false;
@@ -413,7 +413,7 @@ namespace
 		{
 			tasks.push_back(std::make_unique<Task>([&ran, index] { ++ran[index]; }, counter));
 			const int pending_before = counter.pending.fetch_add(1) + 1;
-			pool.Schedule_task(tasks.back().get());
+			pool.Schedule(tasks.back().get());
 			if (ran[index] == 1)
 			{
 				ran_inline = true;
@@ -422,7 +422,7 @@ namespace
 		}
 		CHECK(ran_inline);
 
-		while (pool.Try_run_one()) {}
+		while (pool.Try_run_task()) {}
 		CHECK(counter.pending.load() == 0);
 		unsigned wrong = 0;
 		for (std::size_t index = 0; index < tasks.size(); ++index)
@@ -438,14 +438,14 @@ namespace
 		Thread_Pool pool(Config(1, 1));
 		Thread_Registration registration(pool);
 
-		Group_counter counter(pool.Thread_index());
+		Group_counter counter(pool.Current_slot_index());
 		int ran = 0;
 		for (int round = 0; round < rounds; ++round)
 		{
 			std::this_thread::sleep_for(round % 2 == 0 ? 1ms : 0ms);
 			Task task([&ran] { ++ran; }, counter);
 			counter.pending.fetch_add(1);
-			pool.Schedule_task(&task);
+			pool.Schedule(&task);
 			Spin_until([&counter] { return counter.pending.load(std::memory_order_acquire) == 0; });
 		}
 		CHECK(ran == rounds);
@@ -461,7 +461,7 @@ namespace
 		Thread_Pool pool(Config(0, 2));
 		Thread_Registration registration(pool);
 
-		Group_counter main_counter(pool.Thread_index());
+		Group_counter main_counter(pool.Current_slot_index());
 		std::atomic<int> main_ran{0};
 		Task main_task_1([&main_ran] { main_ran.fetch_add(1); }, main_counter);
 		Task main_task_2([&main_ran] { main_ran.fetch_add(1); }, main_counter);
@@ -469,7 +469,7 @@ namespace
 		for (Task* task : {&main_task_1, &main_task_2, &main_task_3})
 		{
 			main_counter.pending.fetch_add(1);
-			pool.Schedule_task(task);
+			pool.Schedule(task);
 		}
 
 		bool first_ran_own = false;
@@ -480,17 +480,17 @@ namespace
 		int main_ran_after_third = -1;
 		std::thread other([&] {
 			Thread_Registration other_registration(pool);
-			Group_counter own_counter(pool.Thread_index());
+			Group_counter own_counter(pool.Current_slot_index());
 			int own_ran = 0;
 			Task own_task([&own_ran] { ++own_ran; }, own_counter);
 			own_counter.pending.fetch_add(1);
-			pool.Schedule_task(&own_task);
+			pool.Schedule(&own_task);
 
-			first_ran_own = pool.Try_run_one() && own_ran == 1;
+			first_ran_own = pool.Try_run_task() && own_ran == 1;
 			main_ran_after_first = main_ran.load();
-			second_stole = pool.Try_run_one();
+			second_stole = pool.Try_run_task();
 			main_ran_after_second = main_ran.load();
-			third_stole = pool.Try_run_one();
+			third_stole = pool.Try_run_task();
 			main_ran_after_third = main_ran.load();
 		});
 		other.join();
@@ -503,10 +503,10 @@ namespace
 		CHECK(main_ran_after_third == 2);
 
 		// Al principal le queda una; después, nada.
-		CHECK(pool.Try_run_one());
+		CHECK(pool.Try_run_task());
 		CHECK(main_ran.load() == 3);
 		CHECK(main_counter.pending.load() == 0);
-		CHECK(!pool.Try_run_one());
+		CHECK(!pool.Try_run_task());
 	}
 
 	// Quien trae trabajo a su deque lo termina. Dos hilos registrados y 0 workers. El otro hilo
@@ -536,7 +536,7 @@ namespace
 				ran_on_main[index].store(std::this_thread::get_id() == main_thread);
 				runs[index].fetch_add(1);
 			};
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit_for_each(count, 1, body);
 			submitted.store(true);
 			Spin_until([&may_wait] { return may_wait.load(); });
@@ -544,7 +544,7 @@ namespace
 		});
 		Spin_until([&submitted] { return submitted.load(); });
 
-		const bool ran_one = pool.Try_run_one();
+		const bool ran_one = pool.Try_run_task();
 		unsigned wrong_after_try = 0;
 		for (std::size_t index = 0; index < count; ++index)
 		{
@@ -580,20 +580,20 @@ namespace
 		std::array<int, 4> runs{};
 		int loose_runs = 0;
 		const auto body = [&runs](std::size_t index) { ++runs[index]; };
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Submit([&loose_runs] { ++loose_runs; });
 		group.Submit_for_each(runs.size(), 1, body);
 
-		CHECK(pool.Try_run_one());
+		CHECK(pool.Try_run_task());
 		CHECK(runs == std::array<int, 4>{1, 0, 0, 0});
-		CHECK(pool.Try_run_one());
+		CHECK(pool.Try_run_task());
 		CHECK(runs == std::array<int, 4>{1, 1, 0, 0});
-		CHECK(pool.Try_run_one());
+		CHECK(pool.Try_run_task());
 		CHECK(runs == std::array<int, 4>{1, 1, 1, 1});
 		CHECK(loose_runs == 0);
-		CHECK(pool.Try_run_one());
+		CHECK(pool.Try_run_task());
 		CHECK(loose_runs == 1);
-		CHECK(!pool.Try_run_one());
+		CHECK(!pool.Try_run_task());
 		group.Wait();
 	}
 
@@ -604,7 +604,7 @@ namespace
 		{
 			Thread_Pool pool(Config(workers, 1));
 			Thread_Registration registration(pool);
-			CHECK(!pool.Try_run_one());
+			CHECK(!pool.Try_run_task());
 		}
 	}
 
@@ -615,9 +615,9 @@ namespace
 	{
 		Thread_Pool pool(Config(1, 1));
 		Thread_Registration registration(pool);
-		Group_counter counter(pool.Thread_index());
+		Group_counter counter(pool.Current_slot_index());
 		for (int call = 0; call < 5; ++call)
-			pool.Park_waiter(counter);
+			pool.Park_owner(counter);
 		CHECK(counter.pending.load() == 0);
 	}
 
@@ -635,7 +635,7 @@ namespace
 		Thread_Registration registration(pool);
 
 		// Pendiente, pero en ningún deque hasta el final.
-		Group_counter counter(pool.Thread_index());
+		Group_counter counter(pool.Current_slot_index());
 		int held_runs = 0;
 		Task held([&held_runs] { ++held_runs; }, counter);
 		counter.pending.fetch_add(1);
@@ -646,20 +646,20 @@ namespace
 		bool other_ran_own = false;
 		std::thread other([&] {
 			Thread_Registration other_registration(pool);
-			Group_counter other_counter(pool.Thread_index());
+			Group_counter other_counter(pool.Current_slot_index());
 			Task queued_task([&other_runs] { other_runs.fetch_add(1); }, other_counter);
 			other_counter.pending.fetch_add(1);
-			pool.Schedule_task(&queued_task);
+			pool.Schedule(&queued_task);
 			queued.store(true);
 			Spin_until([&waiter_returned] { return waiter_returned.load(); });
 			// Park_waiter no ejecuta nada: su tarea sigue en su deque.
-			other_ran_own = pool.Try_run_one() && other_counter.pending.load() == 0;
+			other_ran_own = pool.Try_run_task() && other_counter.pending.load() == 0;
 		});
 		Spin_until([&queued] { return queued.load(); });
 
-		const Loom::Pool_counters before = pool.Counters();
+		const Loom::Pool_Counters before = pool.Counters();
 		pool.Park_waiter(counter);
-		const Loom::Pool_counters delta = pool.Counters() - before;
+		const Loom::Pool_Counters delta = pool.Counters() - before;
 		const int other_runs_while_parking = other_runs.load();
 		waiter_returned.store(true);
 		other.join();
@@ -667,11 +667,11 @@ namespace
 		CHECK(counter.pending.load() == 1);
 		CHECK(other_runs_while_parking == 0);
 		CHECK(other_ran_own);
-		if (Thread_Pool::Counters_enabled()) CHECK(delta[Pool_counter::Waiter_sleeps] == 0);
+		if (Thread_Pool::Counters_enabled()) CHECK(delta[Pool_Event::Waiter_sleeps] == 0);
 
 		// La tarea retenida se ejecuta para dejar el contador a 0.
-		pool.Schedule_task(&held);
-		CHECK(pool.Try_run_one());
+		pool.Schedule(&held);
+		CHECK(pool.Try_run_task());
 		CHECK(held_runs == 1);
 		CHECK(counter.pending.load() == 0);
 	}
@@ -684,7 +684,7 @@ namespace
 		Thread_Pool pool(Config(1, 1));
 		Thread_Registration registration(pool);
 
-		Group_counter counter(pool.Thread_index());
+		Group_counter counter(pool.Current_slot_index());
 		int ran = 0;
 		for (int round = 0; round < rounds; ++round)
 		{
@@ -695,7 +695,7 @@ namespace
 				++ran;
 			}, counter);
 			counter.pending.fetch_add(1);
-			pool.Schedule_task(&task);
+			pool.Schedule(&task);
 			Spin_until([&started] { return started.load(); });
 			while (counter.pending.load(std::memory_order_acquire) != 0)
 				pool.Park_waiter(counter);

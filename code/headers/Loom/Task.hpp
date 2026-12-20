@@ -5,14 +5,14 @@
 #include <cstddef>
 #include <new>
 #include <utility>
-#include <Loom/detail/Cache_line.hpp>
+#include <Loom/detail/Cache_Line.hpp>
 namespace Loom
 {
-    struct Group_counter
+    struct Group_State
     {
-        std::atomic<int> pending{0};
+        std::atomic<int> pending_count{0};
         const unsigned owner_index;
-        explicit Group_counter(const unsigned owner) noexcept : owner_index(owner) {}
+        explicit Group_State(const unsigned _owner_index) noexcept : owner_index(_owner_index) {}
     };
 
     class alignas(detail::cache_line_size) Task
@@ -26,7 +26,7 @@ namespace Loom
         // group's pending counter. Neither copyable nor movable: the pool and the group refer
         // to it by address. Destroying a Task that was never run is a bug (asserted).
         template <typename F>
-        Task(F&& function, Group_counter& group_counter) noexcept : counter(&group_counter)
+        Task(F&& function, Group_State& _group) noexcept : group(&_group)
         {
             using Callable = std::decay_t<F>;
             static_assert(sizeof(Callable) <= storage_size, "Callable too big for Task: capture by reference or pointer instead of by value");
@@ -53,7 +53,7 @@ namespace Loom
             invoker(storage);
             invoker = nullptr;
         }
-        Group_counter* Counter() const{return counter;}
+        Group_State* Group() const{return group;}
 
     private:
 
@@ -75,7 +75,7 @@ namespace Loom
         // storage (48 bytes, 16-aligned), invoker (8), pending (8).
         alignas(storage_alignment) std::byte storage[storage_size];
         void (*invoker)(void*) noexcept = nullptr;
-        Group_counter* counter = nullptr;
+        Group_State* group = nullptr;
     };
     static_assert(sizeof(Task) == 64, "Task must be exactly 64 bytes");
     static_assert(alignof(Task) == 64, "Task must be align of 64 bytes");

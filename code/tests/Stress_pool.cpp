@@ -1,9 +1,9 @@
 #include "Check.hpp"
-#include <Loom/Parallel_algorithms.hpp>
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Parallel_Algorithms.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
-#include <Loom/detail/Spin_wait.hpp>
+#include <Loom/detail/Spin_Wait.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -35,10 +35,10 @@
 namespace
 {
 	using namespace std::chrono_literals;
-	using Loom::Tasks_Group;
+	using Loom::Task_Group;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
-	using Loom::detail::no_participant;
+	using Loom::detail::no_slot;
 
 	constexpr unsigned seed = 20261211;
 
@@ -115,10 +115,10 @@ namespace
 		Thread_Pool pool(Config_with_spin(workers, spin_budget));
 		Thread_Registration registration(pool);
 		Random random(seed + workers);
-		const Loom::Pool_counters before = pool.Counters();
+		const Loom::Pool_Counters before = pool.Counters();
 
 		std::atomic<int> ran{0};
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (int round = 0; round < rounds; ++round)
 		{
 			const unsigned task_count = 1 + random() % 3;
@@ -134,8 +134,8 @@ namespace
 
 		// No es una garantía, pero con presupuesto 0 y miles de rondas Wait tiene que haberse
 		// dormido alguna vez; si no, la prueba no ha ejercitado el despertar de quien espera.
-		const Loom::Pool_counters delta = pool.Counters() - before;
-		if (Thread_Pool::Counters_enabled() && spin_budget == 0us && delta[Loom::Pool_counter::Waiter_sleeps] == 0)
+		const Loom::Pool_Counters delta = pool.Counters() - before;
+		if (Thread_Pool::Counters_enabled() && spin_budget == 0us && delta[Loom::Pool_Event::Waiter_sleeps] == 0)
 			std::printf("Aviso: con presupuesto 0 y %u workers, Wait no ha llegado a dormirse\n", workers);
 	}
 
@@ -151,7 +151,7 @@ namespace
 		for (int round = 0; round < rounds; ++round)
 		{
 			std::atomic<bool> done{false};
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			Random_delay(random);
 			group.Submit([&done] { done.store(true); });
 			Spin_until([&done] { return done.load(); });
@@ -175,13 +175,13 @@ namespace
 
 	struct Index_table
 	{
-		explicit Index_table(const Thread_Pool& observed) : pool(&observed), owner(observed.Thread_count()) {}
+		explicit Index_table(const Thread_Pool& observed) : pool(&observed), owner(observed.Slot_count()) {}
 
 		// Lo llama cada tarea: su índice tiene que ser de su hilo, y solo de su hilo.
 		void Check_from_task() noexcept
 		{
-			const unsigned index = pool->Thread_index();
-			if (index >= pool->Thread_count())
+			const unsigned index = pool->Current_slot_index();
+			if (index >= pool->Slot_count())
 			{
 				problems.fetch_add(1);
 				return;
@@ -225,7 +225,7 @@ namespace
 				for (int round = 0; round < registrations_per_thread; ++round)
 				{
 					Thread_Registration registration(pool);
-					const unsigned index = pool.Thread_index();
+					const unsigned index = pool.Current_slot_index();
 					if (index < workers || index >= workers + external)
 					{
 						table.problems.fetch_add(1);
@@ -233,18 +233,18 @@ namespace
 					}
 					if (table.owner[index].exchange(token) != 0) table.problems.fetch_add(1);
 					{
-						Tasks_Group group(pool);
+						Task_Group group(pool);
 						const unsigned task_count = random() % 8;
 						for (unsigned task = 0; task < task_count; ++task)
 							group.Submit([&table] { table.Check_from_task(); });
 						Random_delay(random);
 						group.Wait();
 					}
-					if (pool.Thread_index() != index) table.problems.fetch_add(1);
+					if (pool.Current_slot_index() != index) table.problems.fetch_add(1);
 					// Se suelta antes de darse de baja: después, otro hilo puede recibir el índice.
 					table.owner[index].store(0);
 				}
-				if (pool.Thread_index() != no_participant) table.problems.fetch_add(1);
+				if (pool.Current_slot_index() != no_slot) table.problems.fetch_add(1);
 			});
 		}
 		for (std::thread& thread : threads) thread.join();
@@ -269,7 +269,7 @@ namespace
 			if (random() % 4 == 0) continue;
 
 			Thread_Registration registration(pool);
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			const int task_count = 1 + static_cast<int>(random() % 40);
 			for (int task = 0; task < task_count; ++task)
 				group.Submit([&ran] { ran.fetch_add(1, std::memory_order_relaxed); });
@@ -289,7 +289,7 @@ namespace
 			leaves.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		Tasks_Group children;
+		Task_Group children;
 		children.Submit([depth, &leaves] { Run_tree(depth - 1, leaves); });
 		children.Submit([depth, &leaves] { Run_tree(depth - 1, leaves); });
 		children.Wait();
@@ -321,7 +321,7 @@ namespace
 					if (random() % 2 == 0)
 					{
 						std::fill(slots.begin(), slots.end(), 0);
-						Tasks_Group group(pool);
+						Task_Group group(pool);
 						for (std::size_t task = 0; task < flat_tasks; ++task)
 							group.Submit([&slots, task] { ++slots[task]; });
 						group.Wait();
@@ -359,7 +359,7 @@ namespace
 	}
 
 	template <typename Body>
-	void Submit_range(Tasks_Group& group, std::size_t count, std::size_t grain, const Body& body)
+	void Submit_range(Task_Group& group, std::size_t count, std::size_t grain, const Body& body)
 	{
 		if (grain == 0) group.Submit_for_each(count, body);
 		else group.Submit_for_each(count, grain, body);
@@ -394,7 +394,7 @@ namespace
 			used = 1 + random() % max_flat_range;
 			const std::size_t grain = Random_grain(random, 8);
 			const auto body = [&cells](std::size_t index) { ++cells[index]; };
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			Submit_range(group, used, grain, body);
 			Random_delay(random);
 			group.Wait();
@@ -416,7 +416,7 @@ namespace
 			const std::size_t tail_grain = Random_grain(random, 8);
 			const auto head = [&cells](std::size_t index) { ++cells[index]; };
 			const auto tail = [&cells, second_cut](std::size_t index) { ++cells[second_cut + index]; };
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			Submit_range(group, first_cut, head_grain, head);
 			for (std::size_t index = first_cut; index < second_cut; ++index)
 				group.Submit([&cells, index] { ++cells[index]; });
@@ -437,7 +437,7 @@ namespace
 				const auto cell_body = [&cells, row, columns](std::size_t column) { ++cells[row * columns + column]; };
 				if (row % 2 == 0)
 				{
-					Tasks_Group inner(pool);
+					Task_Group inner(pool);
 					Submit_range(inner, columns, column_grain, cell_body);
 					inner.Wait();
 				}
@@ -446,7 +446,7 @@ namespace
 					Parallel_for_range(pool, columns, column_grain, cell_body);
 				}
 			};
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			Submit_range(group, rows, row_grain, row_body);
 			group.Wait();
 			break;

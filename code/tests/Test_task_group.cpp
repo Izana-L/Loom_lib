@@ -1,5 +1,5 @@
 #include "Check.hpp"
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
@@ -20,7 +20,7 @@
 
 namespace
 {
-	using Loom::Tasks_Group;
+	using Loom::Task_Group;
 	using Worker_count = std::optional<unsigned>;
 	// Empty means "the pool's default" (cores minus one).
 	constexpr Worker_count default_workers = std::nullopt;
@@ -54,7 +54,7 @@ namespace
 	constexpr Grain automatic = std::nullopt;
 
 	template <typename Body>
-	void Submit_range(Tasks_Group& group, std::size_t count, Grain grain, const Body& body)
+	void Submit_range(Task_Group& group, std::size_t count, Grain grain, const Body& body)
 	{
 		if (grain) group.Submit_for_each(count, *grain, body);
 		else group.Submit_for_each(count, body);
@@ -83,35 +83,35 @@ namespace
 	// ---- El tipo ----
 
 	// No se copia ni se mueve: los Task guardan la dirección de su contador.
-	static_assert(!std::is_copy_constructible_v<Tasks_Group>);
-	static_assert(!std::is_move_constructible_v<Tasks_Group>);
-	static_assert(!std::is_copy_assignable_v<Tasks_Group>);
-	static_assert(!std::is_move_assignable_v<Tasks_Group>);
+	static_assert(!std::is_copy_constructible_v<Task_Group>);
+	static_assert(!std::is_move_constructible_v<Task_Group>);
+	static_assert(!std::is_copy_assignable_v<Task_Group>);
+	static_assert(!std::is_move_assignable_v<Task_Group>);
 
 	// Un Task por línea de caché.
 	static_assert(alignof(Loom::Task) == 64);
 
 	// Nada lanza: quedarse sin memoria termina el programa.
-	static_assert(std::is_nothrow_constructible_v<Tasks_Group, Loom::Thread_Pool&>);
-	static_assert(std::is_nothrow_default_constructible_v<Tasks_Group>);
-	static_assert(std::is_nothrow_destructible_v<Tasks_Group>);
-	static_assert(noexcept(std::declval<Tasks_Group&>().Wait()));
-	static_assert(noexcept(std::declval<Tasks_Group&>().Submit([] {})));
+	static_assert(std::is_nothrow_constructible_v<Task_Group, Loom::Thread_Pool&>);
+	static_assert(std::is_nothrow_default_constructible_v<Task_Group>);
+	static_assert(std::is_nothrow_destructible_v<Task_Group>);
+	static_assert(noexcept(std::declval<Task_Group&>().Wait()));
+	static_assert(noexcept(std::declval<Task_Group&>().Submit([] {})));
 	using Empty_body = decltype([](std::size_t) {});
-	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_for_each(std::size_t{1}, std::declval<const Empty_body&>())));
+	static_assert(noexcept(std::declval<Task_Group&>().Submit_for_each(std::size_t{1}, std::declval<const Empty_body&>())));
 	// Un cuerpo con nombre se acepta; un temporal o un std::move no compilan.
 	template <typename Body>
-	concept Accepts_body = requires(Tasks_Group& group) { group.Submit_for_each(std::size_t{1}, std::declval<Body>()); };
+	concept Accepts_body = requires(Task_Group& group) { group.Submit_for_each(std::size_t{1}, std::declval<Body>()); };
 	static_assert(Accepts_body<Empty_body&>);
 	static_assert(Accepts_body<const Empty_body&>);
 	static_assert(!Accepts_body<Empty_body>);
 	static_assert(!Accepts_body<const Empty_body>);
 	static_assert(!Accepts_body<Empty_body&&>);
 	// Lo mismo con grano.
-	static_assert(noexcept(std::declval<Tasks_Group&>().Submit_for_each(std::size_t{1}, std::size_t{1},
+	static_assert(noexcept(std::declval<Task_Group&>().Submit_for_each(std::size_t{1}, std::size_t{1},
 																		std::declval<const Empty_body&>())));
 	template <typename Body>
-	concept Accepts_body_with_grain = requires(Tasks_Group& group) {
+	concept Accepts_body_with_grain = requires(Task_Group& group) {
 		group.Submit_for_each(std::size_t{1}, std::size_t{1}, std::declval<Body>());
 	};
 	static_assert(Accepts_body_with_grain<Empty_body&>);
@@ -130,11 +130,11 @@ namespace
 		Loom::Thread_Registration registration(pool);
 
 		int value = 0;
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Wait();
 		group.Wait();
 		{
-			Tasks_Group unused(pool);
+			Task_Group unused(pool);
 		}
 
 		group.Submit([&value] { value = 1; });
@@ -153,7 +153,7 @@ namespace
 		Loom::Thread_Registration registration(pool);
 
 		std::vector<int> slots(task_count, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (std::size_t index = 0; index < task_count; ++index)
 			group.Submit([&slots, index] { ++slots[index]; });
 		group.Wait();
@@ -172,7 +172,7 @@ namespace
 
 		std::vector<int> slots(task_count, 0);
 		{
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (std::size_t index = 0; index < task_count; ++index)
 				group.Submit([&slots, index] { ++slots[index]; });
 		}
@@ -193,7 +193,7 @@ namespace
 		Loom::Thread_Registration registration(pool);
 
 		std::vector<int> slots(max_tasks, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		std::size_t failed_rounds = 0;
 		for (std::size_t round = 0; round < round_count; ++round)
 		{
@@ -222,8 +222,8 @@ namespace
 
 		std::vector<int> slots_a(task_count, 0);
 		std::vector<int> slots_b(task_count, 0);
-		Tasks_Group group_a(pool);
-		Tasks_Group group_b(pool);
+		Task_Group group_a(pool);
+		Task_Group group_b(pool);
 		for (std::size_t index = 0; index < task_count; ++index)
 		{
 			group_a.Submit([&slots_a, index] { ++slots_a[index]; });
@@ -282,7 +282,7 @@ namespace
 
 		auto value = std::make_unique<int>(42);
 		int result = 0;
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Submit([owned = std::move(value), &result] { result = *owned; });
 		group.Wait();
 
@@ -301,7 +301,7 @@ namespace
 		std::atomic<int> copies{0};
 		std::atomic<int> destructions{0};
 		std::vector<int> slots(task_count, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (std::size_t index = 0; index < task_count; ++index)
 			group.Submit(Counted_callable(copies, destructions, slots[index]));
 		group.Wait();
@@ -322,7 +322,7 @@ namespace
 		std::atomic<int> destructions{0};
 		int slot = 0;
 		Counted_callable named(copies, destructions, slot);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Submit(named);
 		group.Wait();
 
@@ -355,7 +355,7 @@ namespace
 		bool inside_submit = false;
 		int inline_count = 0;
 		std::vector<int> slots(task_count, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 
 		group.Submit([&blocker_started, &release_blocker] {
 			blocker_started.store(true);
@@ -392,7 +392,7 @@ namespace
 			leaves.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		Tasks_Group children;
+		Task_Group children;
 		children.Submit([depth, &leaves] { Run_tree_node(depth - 1, leaves); });
 		children.Submit([depth, &leaves] { Run_tree_node(depth - 1, leaves); });
 		children.Wait();
@@ -439,7 +439,7 @@ namespace
 			for (const std::size_t count : counts)
 			{
 				for (int& slot : slots) slot = 0;
-				Tasks_Group group(pool);
+				Task_Group group(pool);
 				Submit_range(group, count, grain, body);
 				group.Wait();
 
@@ -466,7 +466,7 @@ namespace
 		Loom::Thread_Registration registration(pool);
 
 		std::vector<int> slots(max_tasks, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		std::size_t failed_rounds = 0;
 		for (std::size_t round = 0; round < round_count; ++round)
 		{
@@ -519,7 +519,7 @@ namespace
 
 		std::vector<int> slots(task_count, 0);
 		const Pinned_body body(slots);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Submit_for_each(task_count, body);
 		group.Wait();
 
@@ -552,7 +552,7 @@ namespace
 			++ran;
 		};
 
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Submit_for_each(task_count, body);
 		const std::size_t ran_before_wait = ran;
 		group.Wait();
@@ -582,7 +582,7 @@ namespace
 		bool inside_submit = false;
 		int inline_count = 0;
 		std::vector<int> slots(task_count, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 
 		group.Submit([&blocker_started, &release_blocker] {
 			blocker_started.store(true);
@@ -623,7 +623,7 @@ namespace
 		const auto one = [&slots](std::size_t index) { ++slots[index]; };
 		const auto two = [&slots](std::size_t index) { ++slots[1 + index]; };
 		const auto variable = [&slots](std::size_t index) { ++slots[first_variable + index]; };
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		std::size_t failed_rounds = 0;
 		for (std::size_t round = 0; round < round_count; ++round)
 		{
@@ -680,7 +680,7 @@ namespace
 					for (int& slot : slots) slot = 0;
 					{
 						Loom::Thread_Registration registration(pool);
-						Tasks_Group group(pool);
+						Task_Group group(pool);
 						group.Submit_for_each(count, body);
 						group.Wait();
 					}
@@ -724,7 +724,7 @@ namespace
 				started.fetch_add(1);
 				while (started.load() < task_count) std::this_thread::yield();
 			};
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit_for_each(task_count, body);
 			group.Wait();
 
@@ -765,7 +765,7 @@ namespace
 			for (const std::size_t count : counts)
 			{
 				const std::size_t automatic_leaves = std::min(count, leaves_per_thread * threads);
-				if (pool.Leaf_count(count) != automatic_leaves) ++wrong_leaf_count;
+				if (pool.Default_leaf_count(count) != automatic_leaves) ++wrong_leaf_count;
 
 				for (const Grain grain : {automatic, Grain{1}, Grain{3}, Grain{7}, Grain{count}, Grain{count + 5}})
 				{
@@ -774,15 +774,15 @@ namespace
 					const std::size_t expected = grain ? Leaves_for_grain(count, *grain) : automatic_leaves;
 
 					for (int& slot : slots) slot = 0;
-					const Loom::Pool_counters before = pool.Counters();
+					const Loom::Pool_Counters before = pool.Counters();
 					{
-						Tasks_Group group(pool);
+						Task_Group group(pool);
 						Submit_range(group, count, grain, body);
 						group.Wait();
 					}
-					const Loom::Pool_counters delta = pool.Counters() - before;
+					const Loom::Pool_Counters delta = pool.Counters() - before;
 
-					if (counters && delta[Loom::Pool_counter::Executed_tasks] != expected) ++wrong_tasks;
+					if (counters && delta[Loom::Pool_Event::Executed_tasks] != expected) ++wrong_tasks;
 					if (!All_equal(slots, 0, count, 1) || !All_equal(slots, count, max_count, 0)) ++wrong_indices;
 				}
 			}
@@ -810,7 +810,7 @@ namespace
 		for (const std::size_t count : counts)
 		{
 			for (int& slot : slots) slot = 0;
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			group.Submit_for_each(count, body);
 			group.Wait();
 
@@ -846,8 +846,8 @@ namespace
 		std::size_t single_index_leaves = 0;
 		for (const Grain grain : {automatic, Grain{7}})
 		{
-			const std::size_t leaves = grain ? Leaves_for_grain(count, *grain) : pool.Leaf_count(count);
-			Tasks_Group group(pool);
+			const std::size_t leaves = grain ? Leaves_for_grain(count, *grain) : pool.Default_leaf_count(count);
+			Task_Group group(pool);
 			Submit_range(group, count, grain, body);
 			group.Wait();
 
@@ -907,5 +907,5 @@ int main()
 	for (const unsigned workers : {0u, 2u})
 		Test_for_each_automatic_every_index_once(workers);
 
-	return Loom_test::Result("Test_tasks_group");
+	return Loom_test::Result("Test_Task_Group");
 }

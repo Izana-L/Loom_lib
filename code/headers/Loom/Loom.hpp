@@ -8,9 +8,9 @@
 #include <Loom/Parker.hpp>
 #include <Loom/Task.hpp>
 #include <Loom/Thread_Pool.hpp>
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Registration.hpp>
-#include <Loom/detail/Cache_line.hpp>
-#include <Loom/detail/Spin_wait.hpp>
-#include <Loom/Parallel_algorithms.hpp>
-#include <Loom/detail/Range_task.hpp>
+#include <Loom/detail/Cache_Line.hpp>
+#include <Loom/detail/Spin_Wait.hpp>
+#include <Loom/Parallel_Algorithms.hpp>
+#include <Loom/detail/Range_Task.hpp>
