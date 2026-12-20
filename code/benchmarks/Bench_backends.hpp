@@ -26,10 +26,10 @@
 
 #include "Bench_harness.hpp"
 
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
-#include <Loom/Parallel_algorithms.hpp>
+#include <Loom/Parallel_Algorithms.hpp>
 #include <cstddef>
 
 namespace Bench
@@ -66,12 +66,12 @@ namespace Bench
 		template <typename Body>
 		void Fork_join(std::size_t count, const Body& body)
 		{
-			Loom::Tasks_Group group(pool);
+			Loom::Task_Group group(pool);
 			group.Submit_for_each(count, body);
 			group.Wait();
 		}
 
-		[[nodiscard]] Loom::Pool_counters Counters() const noexcept { return pool.Counters(); }
+		[[nodiscard]] Loom::Pool_Counters Counters() const noexcept { return pool.Counters(); }
 
 	protected:
 		static Loom::Pool_Config Config(unsigned threads, const Pool_settings& settings)

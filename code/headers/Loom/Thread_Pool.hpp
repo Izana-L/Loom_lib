@@ -53,9 +53,9 @@ namespace Loom
         Count                      // Not a counter: the number of counters.
     };
 
-    constexpr std::size_t Event_index(Pool_Event counter) noexcept
+    constexpr std::size_t Event_index(Pool_Event event) noexcept
     {
-        return static_cast<std::size_t>(counter);
+        return static_cast<std::size_t>(event);
     }
     inline constexpr std::size_t pool_event_count = Event_index(Pool_Event::Count);
 
@@ -112,11 +112,11 @@ namespace Loom
         // Try_run_one_task lets a waiting thread help with pending work instead of blocking.
         void Schedule(Task* task) noexcept;
         bool Try_run_task() noexcept;
-        void Park_owner(const Group_State& group_counter) noexcept;
-        void Wait_until_done(const Group_State& group_counter) noexcept;
+        void Park_owner(const Group_State& group) noexcept;
+        void Wait_until_done(const Group_State& group) noexcept;
         bool Push_or_run(Task* task) noexcept;
-        void Wake_workers_after_push(unsigned count) noexcept;
-        void Wake_workers_and_owner(unsigned count, const Group_State& group_counter) noexcept;
+        void Wake_workers_after_push(unsigned wake_count) noexcept;
+        void Wake_workers_and_owner(unsigned wake_count, const Group_State& group) noexcept;
         // ---- Queries ----
         // Cheap read-only accessors, safe to call from any thread.
         static Thread_Pool* Current() noexcept{return current_thread.pool;}
@@ -191,7 +191,7 @@ namespace Loom
         // A worker is woken only when nobody is searching: the waker claims its idle bit,
         // counts it as searching, and only then unparks it.
         void Start_search() noexcept;
-        void Stop_searching() noexcept;
+        void Hand_off_search() noexcept;
         void Wake_workers(unsigned wake_count) noexcept;
 
         // ---- Task execution ----

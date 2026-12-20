@@ -1,8 +1,8 @@
 #include "Check.hpp"
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
-#include <Loom/detail/Spin_wait.hpp>
+#include <Loom/detail/Spin_Wait.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -23,10 +23,10 @@
 
 namespace
 {
-	using Loom::Tasks_Group;
+	using Loom::Task_Group;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
-	using Loom::detail::no_participant;
+	using Loom::detail::no_slot;
 
 	Loom::Pool_Config Config(std::optional<unsigned> workers, unsigned external_threads = 4)
 	{
@@ -41,7 +41,7 @@ namespace
 	struct Execution_record
 	{
 		std::thread::id thread;
-		unsigned index = no_participant;
+		unsigned index = no_slot;
 		const Thread_Pool* pool = nullptr;
 		std::int32_t depth = -1;
 	};
@@ -49,9 +49,9 @@ namespace
 	void Record_this_thread(Execution_record& record, const Thread_Pool& pool) noexcept
 	{
 		record.thread = std::this_thread::get_id();
-		record.index = pool.Thread_index();
-		record.pool = Thread_Pool::Pool_of_this_thread();
-		record.depth = Thread_Pool::Task_depth_of_this_thread();
+		record.index = pool.Current_slot_index();
+		record.pool = Thread_Pool::Current();
+		record.depth = Thread_Pool::Current_task_depth();
 	}
 
 	// Trabajo corto para que las tareas se repartan entre hilos sin depender de cuánto duran.
@@ -77,18 +77,18 @@ namespace
 	static_assert(std::is_nothrow_destructible_v<Thread_Pool>);
 	static_assert(std::is_nothrow_constructible_v<Thread_Registration, Thread_Pool&>);
 	static_assert(std::is_nothrow_destructible_v<Thread_Registration>);
-	static_assert(noexcept(std::declval<Thread_Pool&>().Schedule_task(std::declval<Loom::Task*>())));
-	static_assert(noexcept(std::declval<Thread_Pool&>().Push_task(std::declval<Loom::Task*>())));
-	static_assert(noexcept(std::declval<Thread_Pool&>().Wake_for_tasks(1u)));
-	static_assert(noexcept(std::declval<Thread_Pool&>().Try_run_one()));
-	static_assert(noexcept(std::declval<Thread_Pool&>().Park_waiter(std::declval<const Loom::Group_counter&>())));
-	static_assert(noexcept(std::declval<const Thread_Pool&>().Thread_index()));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Schedule(std::declval<Loom::Task*>())));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Push_or_run(std::declval<Loom::Task*>())));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Wake_workers_after_push(1u)));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Try_run_task()));
+	static_assert(noexcept(std::declval<Thread_Pool&>().Park_owner(std::declval<const Loom::Group_State&>())));
+	static_assert(noexcept(std::declval<const Thread_Pool&>().Current_slot_index()));
 	static_assert(noexcept(std::declval<const Thread_Pool&>().Worker_count()));
-	static_assert(noexcept(std::declval<const Thread_Pool&>().Thread_count()));
+	static_assert(noexcept(std::declval<const Thread_Pool&>().Slot_count()));
 	static_assert(noexcept(std::declval<const Thread_Pool&>().Counters()));
 	static_assert(noexcept(Thread_Pool::Counters_enabled()));
-	static_assert(noexcept(Thread_Pool::Pool_of_this_thread()));
-	static_assert(noexcept(Thread_Pool::Task_depth_of_this_thread()));
+	static_assert(noexcept(Thread_Pool::Current()));
+	static_assert(noexcept(Thread_Pool::Current_task_depth()));
 
 	// ---- S3: número de workers ----
 
@@ -114,8 +114,8 @@ namespace
 
 	// ---- S1: consultas ----
 
-	// Thread_count() vale Worker_count() + K, con K = 0 incluido.
-	void Test_thread_count()
+	// Slot_count() vale Worker_count() + K, con K = 0 incluido.
+	void Test_slot_count()
 	{
 		for (const unsigned workers : {0u, 1u, 3u})
 		{
@@ -124,28 +124,28 @@ namespace
 				if (workers + external == 0) continue; // S4: precondición, no se prueba
 				Thread_Pool pool(Config(workers, external));
 				CHECK(pool.Worker_count() == workers);
-				CHECK(pool.Thread_count() == workers + external);
+				CHECK(pool.Slot_count() == workers + external);
 			}
 		}
 	}
 
-	// Sin ranura: Thread_index() da «sin índice» y Pool_of_this_thread(), nullptr. Registrado:
+	// Sin ranura: Current_slot_index() da «sin índice» y Current(), nullptr. Registrado:
 	// su índice y su pool. Al darse de baja vuelve a no tener nada.
 	void Test_queries_follow_registration()
 	{
 		Thread_Pool pool(Config(2u));
-		CHECK(pool.Thread_index() == no_participant);
-		CHECK(Thread_Pool::Pool_of_this_thread() == nullptr);
-		CHECK(Thread_Pool::Task_depth_of_this_thread() == 0);
+		CHECK(pool.Current_slot_index() == no_slot);
+		CHECK(Thread_Pool::Current() == nullptr);
+		CHECK(Thread_Pool::Current_task_depth() == 0);
 
 		{
 			Thread_Registration registration(pool);
-			CHECK(pool.Thread_index() != no_participant);
-			CHECK(Thread_Pool::Pool_of_this_thread() == &pool);
+			CHECK(pool.Current_slot_index() != no_slot);
+			CHECK(Thread_Pool::Current() == &pool);
 		}
 
-		CHECK(pool.Thread_index() == no_participant);
-		CHECK(Thread_Pool::Pool_of_this_thread() == nullptr);
+		CHECK(pool.Current_slot_index() == no_slot);
+		CHECK(Thread_Pool::Current() == nullptr);
 	}
 
 	// Un hilo registrado en un pool no tiene índice en otro.
@@ -155,9 +155,9 @@ namespace
 		Thread_Pool pool_b(Config(1u));
 		Thread_Registration registration(pool_a);
 
-		CHECK(pool_a.Thread_index() != no_participant);
-		CHECK(pool_b.Thread_index() == no_participant);
-		CHECK(Thread_Pool::Pool_of_this_thread() == &pool_a);
+		CHECK(pool_a.Current_slot_index() != no_slot);
+		CHECK(pool_b.Current_slot_index() == no_slot);
+		CHECK(Thread_Pool::Current() == &pool_a);
 	}
 
 	// ---- H2: el hilo que construye el pool no recibe ranura ----
@@ -167,13 +167,13 @@ namespace
 		for (const unsigned workers : {0u, 1u, 4u})
 		{
 			Thread_Pool pool(Config(workers));
-			CHECK(pool.Thread_index() == no_participant);
-			CHECK(Thread_Pool::Pool_of_this_thread() == nullptr);
+			CHECK(pool.Current_slot_index() == no_slot);
+			CHECK(Thread_Pool::Current() == nullptr);
 
 			// Si quiere usar el pool, se registra como cualquiera y recibe una ranura externa.
 			Thread_Registration registration(pool);
-			CHECK(pool.Thread_index() >= pool.Worker_count());
-			CHECK(pool.Thread_index() < pool.Thread_count());
+			CHECK(pool.Current_slot_index() >= pool.Worker_count());
+			CHECK(pool.Current_slot_index() < pool.Slot_count());
 		}
 	}
 
@@ -191,13 +191,13 @@ namespace
 		// los K registros convivan.
 		std::atomic<unsigned> registered{0};
 		std::atomic<bool> release{false};
-		std::vector<unsigned> indices(external, no_participant);
+		std::vector<unsigned> indices(external, no_slot);
 		std::vector<std::thread> threads;
 		for (unsigned thread = 0; thread < external; ++thread)
 		{
 			threads.emplace_back([&, thread] {
 				Thread_Registration registration(pool);
-				indices[thread] = pool.Thread_index();
+				indices[thread] = pool.Current_slot_index();
 				registered.fetch_add(1);
 				while (!release.load()) std::this_thread::yield();
 			});
@@ -240,7 +240,7 @@ namespace
 		{
 			std::thread thread([&pool, &ran] {
 				Thread_Registration registration(pool);
-				Tasks_Group group(pool);
+				Task_Group group(pool);
 				group.Submit([&ran] { ++ran; });
 				group.Wait();
 			});
@@ -266,7 +266,7 @@ namespace
 
 		std::vector<std::vector<Execution_record>> records(external, std::vector<Execution_record>(tasks_per_thread));
 		std::vector<std::thread::id> submitter_ids(external);
-		std::vector<unsigned> submitter_index(external, no_participant);
+		std::vector<unsigned> submitter_index(external, no_slot);
 		std::atomic<unsigned> index_changes{0};
 		std::atomic<unsigned> ready{0};
 
@@ -276,13 +276,13 @@ namespace
 			submitters.emplace_back([&, thread] {
 				Thread_Registration registration(pool);
 				submitter_ids[thread] = std::this_thread::get_id();
-				submitter_index[thread] = pool.Thread_index();
+				submitter_index[thread] = pool.Current_slot_index();
 
 				// Todos registrados antes de enviar, para que compitan de verdad.
 				ready.fetch_add(1);
 				while (ready.load() < external) std::this_thread::yield();
 
-				Tasks_Group group(pool);
+				Task_Group group(pool);
 				for (std::size_t task = 0; task < tasks_per_thread; ++task)
 				{
 					group.Submit([&pool, &record = records[thread][task]] {
@@ -293,7 +293,7 @@ namespace
 				}
 				group.Wait();
 
-				if (pool.Thread_index() != submitter_index[thread]) index_changes.fetch_add(1);
+				if (pool.Current_slot_index() != submitter_index[thread]) index_changes.fetch_add(1);
 			});
 		}
 		for (std::thread& thread : submitters) thread.join();
@@ -301,7 +301,7 @@ namespace
 		CHECK(index_changes.load() == 0);
 
 		const std::set<std::thread::id> registered_ids(submitter_ids.begin(), submitter_ids.end());
-		std::vector<std::thread::id> owner_of_index(pool.Thread_count());
+		std::vector<std::thread::id> owner_of_index(pool.Slot_count());
 		std::set<std::thread::id> executors;
 		std::set<std::thread::id> worker_executors;
 		unsigned out_of_range = 0;
@@ -316,7 +316,7 @@ namespace
 			{
 				executors.insert(record.thread);
 				if (record.pool != &pool) ++wrong_pool;
-				if (record.index >= pool.Thread_count())
+				if (record.index >= pool.Slot_count())
 				{
 					++out_of_range;
 					continue;
@@ -377,7 +377,7 @@ namespace
 		unsigned outside_calls = 0;
 		unsigned ran = 0;
 
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (std::size_t task = 0; task < task_count; ++task)
 		{
 			inside_pool_call = true;
@@ -422,7 +422,7 @@ namespace
 			Thread_Registration registration(pool);
 			ready.fetch_add(1);
 			while (ready.load() < 2) std::this_thread::yield();
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (Execution_record& record : records)
 			{
 				group.Submit([&pool, &record] {
@@ -443,12 +443,12 @@ namespace
 		for (const Execution_record& record : records_a)
 		{
 			threads_a.insert(record.thread);
-			if (record.pool != &pool_a || record.index == no_participant) ++wrong_pool;
+			if (record.pool != &pool_a || record.index == no_slot) ++wrong_pool;
 		}
 		for (const Execution_record& record : records_b)
 		{
 			threads_b.insert(record.thread);
-			if (record.pool != &pool_b || record.index == no_participant) ++wrong_pool;
+			if (record.pool != &pool_b || record.index == no_slot) ++wrong_pool;
 		}
 		unsigned shared_threads = 0;
 		for (const std::thread::id id : threads_a)
@@ -471,9 +471,9 @@ namespace
 		Thread_Pool pool(config);
 		Thread_Registration registration(pool);
 
-		CHECK(Thread_Pool::Task_depth_of_this_thread() == 0);
+		CHECK(Thread_Pool::Current_task_depth() == 0);
 		std::vector<Execution_record> records(task_count);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (Execution_record& record : records)
 			group.Submit([&pool, &record] { Record_this_thread(record, pool); });
 		group.Wait();
@@ -482,7 +482,7 @@ namespace
 		for (const Execution_record& record : records)
 			if (record.depth != 1) ++wrong_depth;
 		CHECK(wrong_depth == 0);
-		CHECK(Thread_Pool::Task_depth_of_this_thread() == 0);
+		CHECK(Thread_Pool::Current_task_depth() == 0);
 	}
 
 	// Una cadena: cada tarea envía una sola hija y la espera. Dentro de una tarea la
@@ -491,14 +491,14 @@ namespace
 	// así que la profundidad es exacta: la tarea del nivel n ve n.
 	void Run_depth_chain(int level, int max_level, bool exact, std::atomic<unsigned>& wrong_depth)
 	{
-		const std::int32_t depth = Thread_Pool::Task_depth_of_this_thread();
+		const std::int32_t depth = Thread_Pool::Current_task_depth();
 		if (depth < 1 || (exact && depth != level)) wrong_depth.fetch_add(1);
 		if (level == max_level) return;
 
-		Tasks_Group child;
+		Task_Group child;
 		child.Submit([level, max_level, exact, &wrong_depth] { Run_depth_chain(level + 1, max_level, exact, wrong_depth); });
 		child.Wait();
-		if (Thread_Pool::Task_depth_of_this_thread() != depth) wrong_depth.fetch_add(1);
+		if (Thread_Pool::Current_task_depth() != depth) wrong_depth.fetch_add(1);
 	}
 
 	void Test_depth_of_nested_chain(unsigned workers)
@@ -509,11 +509,11 @@ namespace
 
 		std::atomic<unsigned> wrong_depth{0};
 		{
-			Tasks_Group root(pool);
+			Task_Group root(pool);
 			root.Submit([&wrong_depth, workers] { Run_depth_chain(1, max_level, workers == 0, wrong_depth); });
 		}
 		CHECK(wrong_depth.load() == 0);
-		CHECK(Thread_Pool::Task_depth_of_this_thread() == 0);
+		CHECK(Thread_Pool::Current_task_depth() == 0);
 	}
 }
 
@@ -521,7 +521,7 @@ int main()
 {
 	Test_default_worker_count();
 	Test_requested_worker_count();
-	Test_thread_count();
+	Test_slot_count();
 	Test_queries_follow_registration();
 	Test_index_is_per_pool();
 	Test_constructor_thread_has_no_slot();

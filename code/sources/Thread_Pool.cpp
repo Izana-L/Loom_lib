@@ -94,8 +94,8 @@ namespace Loom
         {
             assert(&self == &Self()
                 && "Count_event with another thread's slot: count only in your own");
-            auto& cell = self.counters[Event_index(event)];
-            cell.store( cell.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            auto& counter = self.counters[Event_index(event)];
+            counter.store( counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
     }
     // ---- Submitting and helping ----
@@ -196,9 +196,9 @@ namespace Loom
             const unsigned default_worker_count = hardware_thread_count > 1 ? hardware_thread_count - 1 : 1;
             return std::min(max_workers, default_worker_count);
         }
-        const unsigned requested = *requested_worker_count;
-        assert(requested <= max_workers && "More workers than max_workers (64)");
-        return std::min(requested, max_workers);
+        const unsigned requested_count = *requested_worker_count;
+        assert(requested_count <= max_workers && "More workers than max_workers (64)");
+        return std::min(requested_count, max_workers);
     }
     void Thread_Pool::Stop_and_join_workers() noexcept
     {
@@ -228,10 +228,10 @@ namespace Loom
     }
     Thread_Pool::Slot& Thread_Pool::Self() noexcept
     {
-        const unsigned index = Slot_index_of_this_thread();
-        assert(index != detail::no_slot
+        const unsigned slot_index = Slot_index_of_this_thread();
+        assert(slot_index != detail::no_slot
                && "Called from a thread without a slot in this pool: create a Thread_Registration first");
-        return *slots[index];
+        return *slots[slot_index];
     }
     unsigned Thread_Pool::Register_current_thread() noexcept
     {
@@ -284,7 +284,7 @@ namespace Loom
             }
             Task* task = Search_for_task(worker_index);
             if(!task) return;
-            Stop_searching();
+            Hand_off_search();
             Execute(self,task);
         }
     }
@@ -363,11 +363,11 @@ namespace Loom
         {
             if (++victim_index == slot_count) victim_index = 0;
             if (thief_index == victim_index || victim_index == last_victim_index) continue;
-            Task* _stolen_task = Steal_from(thief,victim_index);
-            if (_stolen_task)
+            Task* stolen_task = Steal_from(thief,victim_index);
+            if (stolen_task)
             {
                  thief.last_victim_index = victim_index;
-                 return _stolen_task;
+                 return stolen_task;
             }
         }
         return nullptr;
@@ -424,11 +424,11 @@ namespace Loom
         [[maybe_unused]] const std::int32_t searching_before = searching_worker_count.fetch_add(1);
         assert(searching_before >= 0 && "searching_worker_count was negative: a searcher was decremented more times than it was counted");
     }
-    void Thread_Pool::Stop_searching() noexcept
+    void Thread_Pool::Hand_off_search() noexcept
     {
-       const std::int32_t searching_workers = searching_worker_count.fetch_sub(1);
-       assert(searching_workers >= 1 && "Stop_searching called by a thread that was not counted as searching");
-       if (searching_workers == 1)
+       const std::int32_t searching_before = searching_worker_count.fetch_sub(1);
+       assert(searching_before >= 1 && "Stop_searching called by a thread that was not counted as searching");
+       if (searching_before == 1)
        {
            Wake_workers(1);
        }

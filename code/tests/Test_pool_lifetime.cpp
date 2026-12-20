@@ -1,8 +1,8 @@
 #include "Check.hpp"
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
-#include <Loom/detail/Spin_wait.hpp>
+#include <Loom/detail/Spin_Wait.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -22,7 +22,7 @@
 namespace
 {
 	using namespace std::chrono_literals;
-	using Loom::Tasks_Group;
+	using Loom::Task_Group;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
 	using Worker_count = std::optional<unsigned>;
@@ -81,7 +81,7 @@ namespace
 		Thread_Registration registration(pool);
 
 		std::vector<Callable_trace> traces(task_count);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (Callable_trace& trace : traces)
 			group.Submit(Traced_callable(trace));
 		group.Wait();
@@ -119,7 +119,7 @@ namespace
 		for (std::size_t round = 0; round < rounds; ++round)
 		{
 			const std::size_t task_count = 1 + (round * 53) % max_tasks;
-			auto group = std::make_unique<Tasks_Group>(pool);
+			auto group = std::make_unique<Task_Group>(pool);
 			for (std::size_t task = 0; task < task_count; ++task)
 				group->Submit([&ran] { ran.fetch_add(1, std::memory_order_relaxed); });
 			group->Wait();
@@ -151,7 +151,7 @@ namespace
 
 	void Mark_worker(const Thread_Pool& pool) noexcept
 	{
-		if (pool.Thread_index() >= pool.Worker_count()) return; // solo los workers
+		if (pool.Current_slot_index() >= pool.Worker_count()) return; // solo los workers
 		thread_local Worker_mark mark;
 		static_cast<void>(mark);
 	}
@@ -181,7 +181,7 @@ namespace
 						if (before != Before_destroy::Nothing)
 						{
 							Thread_Registration registration(pool);
-							Tasks_Group group(pool);
+							Task_Group group(pool);
 							for (std::size_t task = 0; task < task_count; ++task)
 							{
 								group.Submit([&pool] {
@@ -230,7 +230,7 @@ namespace
 		Thread_Pool pool(Config(2u));
 		Thread_Registration registration(pool);
 		int value = 0;
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		group.Submit([&value] { value = 1; });
 		group.Wait();
 		CHECK(value == 1);

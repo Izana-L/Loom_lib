@@ -107,12 +107,12 @@ namespace Loom
     private:
 
         // ---- Constants and helpers ----
-        static std::int64_t Round_up_capacity(std::int64_t requested)
+        static std::int64_t Round_up_capacity(std::int64_t min_capacity)
         {
             constexpr std::int64_t max_capacity = std::int64_t{1} << (std::numeric_limits<std::int64_t>::digits - 1);
-            if (requested < 0 || requested > max_capacity)
+            if (min_capacity < 0 || min_capacity > max_capacity)
                 throw std::length_error("Chase_Lev_Deque: overflow the capacity");
-            return static_cast<std::int64_t>(std::bit_ceil(static_cast<std::uint64_t>(std::max<std::int64_t>(requested, 2))));
+            return static_cast<std::int64_t>(std::bit_ceil(static_cast<std::uint64_t>(std::max<std::int64_t>(min_capacity, 2))));
         }
 
         // ---- Data ----

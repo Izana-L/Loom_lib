@@ -33,26 +33,26 @@ namespace
 {
 	template <typename Backend>
 	concept Has_counters = requires(const Backend& backend) {
-		{ backend.Counters() } -> std::same_as<Loom::Pool_counters>;
+		{ backend.Counters() } -> std::same_as<Loom::Pool_Counters>;
 	};
 
 	// Proporciones de los contadores durante las repeticiones medidas.
-	Bench::Counter_summary Summarize_counters(const Loom::Pool_counters& delta, unsigned repetitions)
+	Bench::Counter_summary Summarize_counters(const Loom::Pool_Counters& delta, unsigned repetitions)
 	{
-		using Loom::Pool_counter;
-		const auto value = [&delta](Pool_counter counter) { return static_cast<double>(delta[counter]); };
-		const double executed = value(Pool_counter::Executed_tasks);
-		const double steals = value(Pool_counter::Steal_successes);
+		using Loom::Pool_Event;
+		const auto value = [&delta](Loom::Pool_Event counter) { return static_cast<double>(delta[counter]); };
+		const double executed = value(Pool_Event::Executed_tasks);
+		const double steals = value(Pool_Event::Steal_successes);
 		const double runs = static_cast<double>(repetitions);
 
 		Bench::Counter_summary summary;
 		summary.stolen_percent = executed > 0 ? 100.0 * steals / executed : 0.0;
-		summary.lost_races_per_steal = steals > 0 ? value(Pool_counter::Steal_lost_races) / steals : 0.0;
-		summary.inline_percent = executed > 0 ? 100.0 * value(Pool_counter::Executed_on_full_deque) / executed : 0.0;
-		summary.worker_sleeps_per_run = value(Pool_counter::Worker_sleeps) / runs;
-		summary.worker_wakes_per_run = value(Pool_counter::Worker_wakes) / runs;
-		summary.waiter_sleeps_per_run = value(Pool_counter::Waiter_sleeps) / runs;
-		summary.waiter_spins_per_run = value(Pool_counter::Waiter_spins) / runs;
+		summary.lost_races_per_steal = steals > 0 ? value(Pool_Event::Steal_lost_races) / steals : 0.0;
+		summary.inline_percent = executed > 0 ? 100.0 * value(Pool_Event::Executed_on_full_deque) / executed : 0.0;
+		summary.worker_sleeps_per_run = value(Pool_Event::Worker_sleeps) / runs;
+		summary.worker_wakes_per_run = value(Pool_Event::Worker_wakes) / runs;
+		summary.waiter_sleeps_per_run = value(Pool_Event::Waiter_sleeps) / runs;
+		summary.waiter_spins_per_run = value(Pool_Event::Waiter_spins) / runs;
 		return summary;
 	}
 
@@ -88,7 +88,7 @@ namespace
 			row.tasks_per_run = tasks_per_run;
 			row.is_reference = is_reference;
 
-			Loom::Pool_counters before{};
+			Loom::Pool_Counters before{};
 			if constexpr (Has_counters<Backend>) before = backend.Counters();
 
 			for (unsigned repetition = 0; repetition < options.repetitions; ++repetition)

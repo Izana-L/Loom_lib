@@ -1,4 +1,4 @@
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
@@ -33,7 +33,7 @@ int main()
 	Loom::Thread_Registration registration(pool);
 
 	{
-		Loom::Tasks_Group group(pool);
+		Loom::Task_Group group(pool);
 		group.Submit([] { throw std::runtime_error("una tarea que lanza"); });
 		group.Wait();
 	}

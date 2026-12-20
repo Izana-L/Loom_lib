@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Loom/detail/Range_Task.hpp"
 #include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <cassert>
@@ -42,7 +43,7 @@ namespace Loom
             }
             Task_Group group(pool);
             detail::Range_Header& header = group.Add_range(index_begin, index_count, leaf_count, leaf_count - 1, body);
-            detail::Run_range<Body>(header, 0, leaf_count);
+            detail::Run_leaves<Body>(header, 0, leaf_count);
             group.Wait();
         }
     }

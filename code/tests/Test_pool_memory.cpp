@@ -1,5 +1,5 @@
 #include "Check.hpp"
-#include <Loom/Tasks_Group.hpp>
+#include <Loom/Task_Group.hpp>
 #include <Loom/Thread_Pool.hpp>
 #include <Loom/Thread_Registration.hpp>
 
@@ -72,7 +72,7 @@ void operator delete(void* memory, std::size_t, std::align_val_t) noexcept { Dea
 
 namespace
 {
-	using Loom::Tasks_Group;
+	using Loom::Task_Group;
 	using Loom::Thread_Pool;
 	using Loom::Thread_Registration;
 
@@ -115,7 +115,7 @@ namespace
 		std::vector<int> slots(task_count, 0);
 		const Allocation_meter group_life;
 		{
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			CHECK(group_life.Allocations() == 0);
 
 			std::size_t allocations_inside_blocks = 0;
@@ -152,7 +152,7 @@ namespace
 		Thread_Registration registration(pool);
 
 		std::vector<int> slots(max_tasks, 0);
-		Tasks_Group group(pool);
+		Task_Group group(pool);
 		for (std::size_t task = 0; task < max_tasks; ++task)
 			group.Submit([&slots, task] { ++slots[task]; });
 		group.Wait();
@@ -178,7 +178,7 @@ namespace
 		std::atomic<int> ran{0};
 		const Allocation_meter meter;
 		{
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (int round = 0; round < 100; ++round)
 			{
 				for (std::size_t task = 0; task < inline_tasks; ++task)
@@ -211,7 +211,7 @@ namespace
 			std::size_t ran_inside = 0;
 			std::size_t first_inline = limit;
 			std::size_t submitted = 0;
-			Tasks_Group group(pool);
+			Task_Group group(pool);
 			for (std::size_t task = 0; task < limit && first_inline == limit; ++task)
 			{
 				inside_submit = true;

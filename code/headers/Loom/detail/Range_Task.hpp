@@ -68,7 +68,7 @@ namespace Loom::detail
     // ---- Allocation ----
     // Create_range is called only by the owner of the group, which links the header into its
     // list and adds task_count to pending. Out of memory terminates, as in the rest of the group.
-    inline Range_Header* Create_range(Thread_Pool& pool, Group_State& counter, const void* body,
+    inline Range_Header* Create_range(Thread_Pool& pool, Group_State& group, const void* body,
                                       std::size_t index_begin, std::size_t index_count, std::size_t leaf_count,
                                       std::size_t task_count) noexcept
     {
@@ -76,7 +76,7 @@ namespace Loom::detail
         assert(task_count <= leaf_count && "A range has one task per leaf at most");
         void* memory = ::operator new(sizeof(Range_Header) + task_count * sizeof(Task),
                                       std::align_val_t{alignof(Range_Header)});
-        return ::new (memory) Range_Header{nullptr, &pool, &counter, body, index_begin,
+        return ::new (memory) Range_Header{nullptr, &pool, &group, body, index_begin,
                                            index_count / leaf_count, index_count % leaf_count, task_count};
     }
 
@@ -147,7 +147,7 @@ namespace Loom::detail
     // What a range task does, and what Parallel_for does on the calling thread: push the
     // halves, wake, run the first leaf.
     template <typename Body>
-    void Run_range(Range_Header& header, std::size_t leaf_begin, std::size_t leaf_end) noexcept
+    void Run_leaves(Range_Header& header, std::size_t leaf_begin, std::size_t leaf_end) noexcept
     {
         if (!Push_right_halves<Body>(header, leaf_begin, leaf_end))
             Wake_for_leaves(header, leaf_end - leaf_begin);
