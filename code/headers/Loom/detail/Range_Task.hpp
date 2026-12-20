@@ -157,6 +157,6 @@ namespace Loom::detail
     template <typename Body>
     void Range_Task<Body>::operator()() const noexcept
     {
-        Run_range<Body>(*header, leaf_begin, leaf_end);
+        Run_leaves<Body>(*header, leaf_begin, leaf_end);
     }
 }
