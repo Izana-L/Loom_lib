@@ -34,7 +34,8 @@ public:
     [[nodiscard]] explicit Task_Group(Thread_Pool& _pool) noexcept
     :pool(_pool), creation_depth(Thread_Pool::Current_task_depth()),state(pool.Current_slot_index())
     {
-        assert(state.owner_index != detail::no_slot && "Tasks_Group created on a thread with no slot in this pool: create a Thread_Registration first");
+        assert(state.owner_index != detail::no_slot
+            && "Task_Group created on a thread with no slot in this pool: create a Thread_Registration first");
     }
 
 	~Task_Group()
@@ -63,7 +64,7 @@ public:
 	void Submit_for_each(std::size_t index_count, std::size_t grain, const Body& body) noexcept
 	{
         Assert_owner_thread();
-        assert(grain >= 1 && "Submit_for_each with grain 0: every task needs at least one index; use 1 for one task per index");
+        assert(grain >= 1 && "grain is 0: use 1 for one task per index");
         if(index_count == 0) return;
         const std::size_t leaf_count = (index_count -1) / grain +1;
         Submit_leaves(index_count, leaf_count, body);
@@ -94,8 +95,8 @@ private:
     static Thread_Pool& Current_pool_or_terminate() noexcept
     {
         if ( Thread_Pool* const current_pool = Thread_Pool::Current()) return *current_pool;
-        assert(false && "Tasks_Group created on a thread with no pool: create a Thread_Registration first, or pass the pool explicitly");
-        std::fputs("Loom: Tasks_Group created on a thread with no pool\n", stderr);
+        assert(false && "Task_Group created on a thread with no pool: register the thread or pass the pool");
+        std::fputs("Loom: Task_Group created on a thread with no pool\n", stderr);
         std::terminate();
     }
     void* Next_task_address() noexcept
@@ -103,13 +104,14 @@ private:
         if (task_count >= inline_task_count)
         {
             const std::size_t block_index = (task_count - inline_task_count) / tasks_per_block;
-            assert(block_index <= task_blocks.size());
+            assert(block_index <= task_blocks.size() && "Task blocks must be filled in order");
             if (block_index == task_blocks.size()) [[unlikely]]
                 task_blocks.push_back(std::make_unique_for_overwrite<Task_Block>());
         }
 
         std::byte* task_address = Task_address(task_count);
-        assert(reinterpret_cast<std::uintptr_t>(task_address) % alignof(Task) == 0);
+        assert(reinterpret_cast<std::uintptr_t>(task_address) % alignof(Task) == 0
+            && "Task storage is misaligned");
         return task_address;
     }
     void Destroy_tasks_and_reset() noexcept
@@ -132,9 +134,10 @@ private:
 
     void Assert_owner_thread() const noexcept
     {
-        assert(pool.Current_slot_index() == state.owner_index && "Tasks_Group used from a thread that is not its owner" );
-		assert(Thread_Pool::Current_task_depth() == creation_depth
-               && "Tasks_Group used from inside a task: a task must create its own Tasks_Group instead of using an outer one");
+        assert(pool.Current_slot_index() == state.owner_index
+            && "Task_Group used from a thread that is not its owner");
+        assert(Thread_Pool::Current_task_depth() == creation_depth
+            && "Task_Group used from inside a task: a task must create its own group");
     }
     std::byte* Task_address(std::size_t task_index) noexcept
     {
@@ -147,7 +150,8 @@ private:
     detail::Range_Header& Add_range(std::size_t index_begin, std::size_t index_count, std::size_t leaf_count,
                                       std::size_t range_task_count, const Body& body) noexcept
     {
-        assert(range_task_count <= INT_MAX && "Range with more tasks than pending can count");
+        assert(range_task_count <= INT_MAX
+            && "Range has more tasks than pending_count (an int) can hold");
         auto header = detail::Create_range(pool, state, std::addressof(body), index_begin, index_count, leaf_count, range_task_count);
         header->next = ranges;
         ranges = header;

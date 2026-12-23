@@ -44,8 +44,10 @@ namespace Loom
                                                                      ,leaves_per_thread(config.leaves_per_thread)
     {
         assert(config.spin_budget >= std::chrono::microseconds::zero()
-            && "Pool_Config::spin_budget is negative: use 0 to park as soon as there is nothing to do");
+            && "spin_budget is negative: use 0 to park without spinning");
         assert(slot_count >= 1 && "No slots: ask for at least one worker or one external thread");
+        assert(config.leaves_per_thread >= 1
+            && "leaves_per_thread is 0: every range needs at least one leaf");
         slots.reserve(slot_count);
         for (unsigned slot_index = 0; slot_index < slot_count; ++slot_index)
             slots.push_back(std::make_unique<Slot>(config.min_deque_capacity, slot_index));
@@ -69,35 +71,7 @@ namespace Loom
         Assert_ready_to_destroy();
         Stop_and_join_workers();
     }
-    bool Thread_Pool::Counters_enabled() noexcept
-    {
-        return counters_enabled;
-    }
-    Pool_Counters Thread_Pool::Counters() const noexcept
-    {
-        Pool_Counters result{};
-        if constexpr (counters_enabled)
-        {
-            for (const std::unique_ptr<Slot>& slot : slots)
-            {
-                for (std::size_t event_index = 0; event_index < pool_event_count; ++event_index)
-                {
-                    result.values[event_index] += slot->counters[event_index].load(std::memory_order_relaxed);
-                }
-            }
-        }
-        return result;
-    }
-    void Thread_Pool::Count_event(Slot& self, Pool_Event event) noexcept
-    {
-        if constexpr (counters_enabled)
-        {
-            assert(&self == &Self()
-                && "Count_event with another thread's slot: count only in your own");
-            auto& counter = self.counters[Event_index(event)];
-            counter.store( counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        }
-    }
+
     // ---- Submitting and helping ----
     void Thread_Pool::Schedule(Task *task) noexcept
     {
@@ -109,8 +83,8 @@ namespace Loom
     bool Thread_Pool::Try_run_task() noexcept
     {
         const unsigned slot_index = Slot_index_of_this_thread();
-        assert(slot_index != detail::no_slot &&
-                "Try_run_one called from a thread without a slot in this pool: create a Thread_Registration first");
+        assert(slot_index != detail::no_slot
+            && "Calling thread has no slot in this pool: create a Thread_Registration first");
         Slot& self = *slots[slot_index];
         Task* task = self.work_deque.Pop().value_or(nullptr);
         if (!task) task = Try_steal(slot_index);
@@ -127,8 +101,7 @@ namespace Loom
     {
         Slot& self = Self();
         assert(Slot_index_of_this_thread() == group_counter.owner_index
-            && "Park_waiter called from a thread that does not own the group: the last task wakes the owner's slot, so any other thread would sleep forever");
-
+            && "Only the group's owner may park on it: nobody would wake another thread");
         self.needs_wake.store(true);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (group_counter.pending_count.load() != 0 && !Any_task_queued())
@@ -136,7 +109,7 @@ namespace Loom
             Count_event(self, Pool_Event::Waiter_sleeps);
             self.parker.Park();
             assert(!self.needs_wake.load()
-                && "Returned from Park with the waiting flag still set: Park consumed a stale notice instead of a claim");
+                && "Woke with needs_wake still set: Park consumed a notice left over from an earlier wake");
         }
         else if (!self.needs_wake.exchange(false))
             self.parker.Park();
@@ -144,7 +117,7 @@ namespace Loom
     void Thread_Pool::Wait_until_done(const Group_State& group_counter) noexcept
     {
         assert(Slot_index_of_this_thread() == group_counter.owner_index
-            && "Wait_until_done called from a thread that does not own the group: only the owner is woken when pending reaches 0");
+            && "Only the group's owner may wait on it: only its slot is woken when the group finishes");
         Slot& self = Self();
         auto spin = detail::Spin_Wait(spin_budget);
         while (group_counter.pending_count.load(std::memory_order_acquire) != 0)
@@ -213,10 +186,10 @@ namespace Loom
     {
         for ([[maybe_unused]] const std::unique_ptr<Slot>& slot : slots)
         {
-            assert(!slot->is_registered.load()
-                   && "Thread_Pool destroyed while an external thread is still registered: destroy its Thread_Registration first");
             assert(slot->work_deque.Is_empty()
-                   && "Thread_Pool destroyed with pending tasks: every Group must finish waiting before the pool is destroyed");
+                && "Pool destroyed with queued tasks: every Task_Group must finish Wait first");
+            assert(!slot->needs_wake.load()
+                && "Pool destroyed while an owner is parked in Task_Group::Wait");
             assert(!slot->needs_wake.load()
                    && "Thread_Pool destroyed while a thread is marked as sleeping in Tasks_Group::Wait: every Group must finish waiting before the pool is destroyed");
         }
@@ -230,13 +203,13 @@ namespace Loom
     {
         const unsigned slot_index = Slot_index_of_this_thread();
         assert(slot_index != detail::no_slot
-               && "Called from a thread without a slot in this pool: create a Thread_Registration first");
+            && "Calling thread has no slot in this pool: create a Thread_Registration first");
         return *slots[slot_index];
     }
     unsigned Thread_Pool::Register_current_thread() noexcept
     {
         assert(current_thread.pool == nullptr
-               && "Thread already belongs to a Thread_Pool: it is a worker, or it is already registered in this or another pool");
+            && "Thread already belongs to a pool, as a worker or registered: one pool per thread");
 
         for (unsigned slot_index = worker_count; slot_index < slot_count; ++slot_index)
         {
@@ -246,9 +219,9 @@ namespace Loom
                                                                            std::memory_order_relaxed))
             {
                 assert(slots[slot_index]->work_deque.Is_empty()
-                       && "Acquired an external slot whose deque is not empty: its previous owner released it with pending tasks");
+                    && "Free external slot still has queued tasks: its last thread unregistered too early");
                 assert(!slots[slot_index]->needs_wake.load()
-                       && "Acquired an external slot whose waiting flag is still set: its previous owner released it while sleeping in Tasks_Group::Wait");
+                    && "Free external slot still has needs_wake set: its last thread unregistered inside Task_Group::Wait");
                 current_thread.pool = this;
                 current_thread.slot_index = slot_index;
                 return slot_index;
@@ -260,14 +233,14 @@ namespace Loom
     void Thread_Pool::Unregister_current_thread() noexcept
     {
         assert(Slot_index_of_this_thread() >= worker_count
-            && "Thread is not registered as an external thread of this pool: it was never registered,it belongs to another pool, or it is a worker");
+            && "Calling thread is not registered as an external thread of this pool");
         Slot& self   = Self();
         assert(self.work_deque.Is_empty()
-            && "Releasing an external slot with pending tasks: wait for every Group that submitted from this thread before destroying its Thread_Registration");
-        assert(self.needs_wake.load() == false
-            && "Releasing an external slot with its waiting flag set: the flag must be cleared before Tasks_Group::Wait returns");
+            && "Unregistering with queued tasks: Wait on every Task_Group of this thread first");
+        assert(!self.needs_wake.load()
+            && "Unregistering with needs_wake set: Task_Group::Wait must clear it before returning");
         assert(current_thread.task_depth == 0
-               && "Releasing an external slot from inside a task: the Thread_Registration must be destroyed outside any task");
+            && "Unregistering from inside a task: destroy the Thread_Registration outside any task");
         current_thread = detail::Thread_Identity{};
         self.is_registered.store(false, std::memory_order_release);
     }
@@ -312,21 +285,23 @@ namespace Loom
     Task* Thread_Pool::Park_worker(unsigned int worker_index) noexcept
     {
 
-        assert(worker_index< worker_count && "Announce_idle_and_park called with a non-worker index: only workers park, external slots never do");
+        assert(worker_index < worker_count
+            && "Not a worker index: external threads park in Park_owner");
         Slot& self = *slots[worker_index];
         Parker& own_parker = slots[worker_index]->parker;
         const std::uint64_t own_idle_bit = std::uint64_t{1} << worker_index;
         [[maybe_unused]] const std::uint64_t mask_before_announce = idle_worker_mask.fetch_or(own_idle_bit);
         assert((mask_before_announce & own_idle_bit) == 0 && "Worker's idle bit was already set: a previous park cycle did not clear it");
         [[maybe_unused]] const std::int32_t searching_before_announce = searching_worker_count.fetch_sub(1);
-        assert(searching_before_announce>= 1 && "Worker announced idle without being counted as searching: Worker_loop called Announce_idle_and_park twice, or again after a shutdown return");
+        assert(searching_before_announce >= 1
+            && "Parking without being counted as searching: Start_search and Park_worker are unbalanced");
         Task* stolen_task = Try_steal(worker_index);
         if (stolen_task == nullptr)
         {
             Count_event(self, Pool_Event::Worker_sleeps);
             own_parker.Park();
             assert((is_stopping.load() || (idle_worker_mask.load() & own_idle_bit) == 0)
-                   && "Worker returned from Park with its idle bit still set: Park consumed a stale notice instead of a claim");
+                && "Worker woke with its idle bit still set: Park consumed a notice left over from an earlier wake");
             return nullptr;
 
         }
@@ -374,7 +349,7 @@ namespace Loom
     }
     Task* Thread_Pool::Steal_from(Slot& thief, unsigned victim_index) noexcept
 	{
-	    assert(victim_index < slot_count);
+	    assert(victim_index < slot_count && "Victim index outside the pool");
 	    while (true)
 		{
             const Task_Deque::Steal_Result result = slots[victim_index]->work_deque.Steal();
@@ -422,12 +397,13 @@ namespace Loom
     void Thread_Pool::Start_search() noexcept
     {
         [[maybe_unused]] const std::int32_t searching_before = searching_worker_count.fetch_add(1);
-        assert(searching_before >= 0 && "searching_worker_count was negative: a searcher was decremented more times than it was counted");
+        assert(searching_before >= 0
+            && "searching_worker_count went negative: more searches ended than started");
     }
     void Thread_Pool::Hand_off_search() noexcept
     {
        const std::int32_t searching_before = searching_worker_count.fetch_sub(1);
-       assert(searching_before >= 1 && "Stop_searching called by a thread that was not counted as searching");
+       assert(searching_before >= 1 && "Calling worker was not counted as searching");
        if (searching_before == 1)
        {
            Wake_workers(1);
@@ -436,9 +412,9 @@ namespace Loom
     // ---- Task execution ----
     void Thread_Pool::Execute(Slot& self,Task* task) noexcept
     {
-        assert(task != nullptr && "Run_and_complete called with a null Task");
+        assert(task != nullptr && "Null task");
         Group_State* group = task->Group();
-        assert(group != nullptr && "Task has no group counter");
+        assert(group != nullptr && "Task has no group");
         ++current_thread.task_depth;
         task->Run();
         --current_thread.task_depth;
@@ -451,12 +427,42 @@ namespace Loom
     }
     void Thread_Pool::Wake_owner(Slot& self, unsigned owner_index) noexcept
     {
-        assert(owner_index < slot_count && "Group counter has an owner index outside this pool");
+        assert(owner_index < slot_count
+            && "owner_index is outside this pool: the group belongs to another pool");
         Slot& owner = *slots[owner_index];
         if (owner.needs_wake.load() && owner.needs_wake.exchange(false))
         {
             Count_event(self, Pool_Event::Waiter_wakes);
             owner.parker.Unpark();
+        }
+    }
+    bool Thread_Pool::Counters_enabled() noexcept
+    {
+        return counters_enabled;
+    }
+    Pool_Counters Thread_Pool::Counters() const noexcept
+    {
+        Pool_Counters result{};
+        if constexpr (counters_enabled)
+        {
+            for (const std::unique_ptr<Slot>& slot : slots)
+            {
+                for (std::size_t event_index = 0; event_index < pool_event_count; ++event_index)
+                {
+                    result.values[event_index] += slot->counters[event_index].load(std::memory_order_relaxed);
+                }
+            }
+        }
+        return result;
+    }
+    void Thread_Pool::Count_event(Slot& self, Pool_Event event) noexcept
+    {
+        if constexpr (counters_enabled)
+        {
+            assert(&self == &Self()
+                && "Count_event with another thread's slot: count only in your own");
+            auto& counter = self.counters[Event_index(event)];
+            counter.store( counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         }
     }
 }

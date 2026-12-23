@@ -22,8 +22,9 @@ namespace Loom
         // ---- Requirements on Type ----
         // Slots are std::atomic<Type>, so Type must be trivially copyable
         // and its atomic must be lock-free.
-        static_assert(std::is_trivially_copyable_v<Type>, "T must be trivially copyable");
-        static_assert(std::atomic<Type>::is_always_lock_free, "std::atomic<T> must be lock-free");
+        static_assert(std::is_trivially_copyable_v<Type>, "Type must be trivially copyable");
+
+        static_assert(std::atomic<Type>::is_always_lock_free, "std::atomic<Type> must be lock-free");
 
     public:
 
@@ -111,7 +112,7 @@ namespace Loom
         {
             constexpr std::int64_t max_capacity = std::int64_t{1} << (std::numeric_limits<std::int64_t>::digits - 1);
             if (min_capacity < 0 || min_capacity > max_capacity)
-                throw std::length_error("Chase_Lev_Deque: overflow the capacity");
+                throw std::length_error("Chase_Lev_Deque: capacity is negative or too large");
             return static_cast<std::int64_t>(std::bit_ceil(static_cast<std::uint64_t>(std::max<std::int64_t>(min_capacity, 2))));
         }
 

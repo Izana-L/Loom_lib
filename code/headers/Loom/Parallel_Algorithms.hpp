@@ -12,8 +12,8 @@ namespace Loom
     template <typename Body>
     void Parallel_for(Thread_Pool& pool, std::size_t begin, std::size_t end, std::size_t grain, const Body& body)
     {
-        assert(grain >= 1 && "Parallel_for with grain 0: the range would never stop splitting");
-        assert(begin <= end && "Parallel_for with begin > end: end - begin would wrap around");
+        assert(grain >= 1 && "grain is 0: use 1 for one task per index");
+        assert(begin <= end && "begin is greater than end");
 
         const std::size_t index_count = end - begin;
         const std::size_t leaf_count = index_count == 0 ? 0 : (index_count - 1) / grain + 1;
@@ -22,7 +22,7 @@ namespace Loom
     template <typename Body>
     void Parallel_for(Thread_Pool& pool, std::size_t begin, std::size_t end, const Body& body)
     {
-        assert(begin <= end && "Parallel_for with begin > end: end - begin would wrap around");
+        assert(begin <= end && "begin is greater than end");
 
         const std::size_t index_count = end - begin;
         const std::size_t leaf_count = pool.Default_leaf_count(index_count);

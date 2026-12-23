@@ -30,7 +30,7 @@ namespace Loom
         {
             using Callable = std::decay_t<F>;
             static_assert(sizeof(Callable) <= storage_size, "Callable too big for Task: capture by reference or pointer instead of by value");
-            static_assert(alignof(Callable) <= storage_alignment, "Callable alignment is greater than the Task storage alignment");
+            static_assert(alignof(Callable) <= storage_alignment,"Callable needs more alignment than Task storage gives (16 bytes): capture it by pointer");
             static_assert(std::is_nothrow_constructible_v<Callable, F>, "Storing the callable must not throw: pass it with std::move");
             static_assert(std::is_invocable_v<Callable&>, "Callable must be invocable with no arguments");
             new (static_cast<void*>(storage)) Callable(std::forward<F>(function));
@@ -49,7 +49,7 @@ namespace Loom
         // after the decrement the Task may no longer exist.
         void Run() noexcept
         {
-            assert(invoker != nullptr && "Run() called on an empty Task");
+            assert(invoker != nullptr && "Task run twice");
             invoker(storage);
             invoker = nullptr;
         }
@@ -78,5 +78,5 @@ namespace Loom
         Group_State* group = nullptr;
     };
     static_assert(sizeof(Task) == 64, "Task must be exactly 64 bytes");
-    static_assert(alignof(Task) == 64, "Task must be align of 64 bytes");
+    static_assert(alignof(Task) == 64, "Task must be aligned to 64 bytes");
 }

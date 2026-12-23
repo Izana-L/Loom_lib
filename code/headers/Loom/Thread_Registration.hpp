@@ -25,7 +25,7 @@ namespace  Loom
 
     		if ( slot_index == detail::no_slot ) [[unlikely]]
     		{
-                std::fputs("Loom: no free external slot in the Thread_Pool\n", stderr);
+                std::fputs("Loom: no free external slot: raise Pool_Config::max_external_threads\n", stderr);
                 std::terminate();
     		}
     	}

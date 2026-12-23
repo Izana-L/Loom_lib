@@ -49,14 +49,16 @@ namespace Loom::detail
         std::size_t remainder;    // N % leaves.
         std::size_t task_count;   // Task slots after the header.
     };
-    static_assert(sizeof(Range_Header) == 64, "Range_header must be exactly one cache line");
-    static_assert(sizeof(Range_Header) % alignof(Task) == 0, "The Task slots after the header must stay aligned");
-    static_assert(std::is_trivially_destructible_v<Range_Header>, "Range_header is freed without running its destructor");
+    static_assert(sizeof(Range_Header) == 64, "Range_Header must be exactly one cache line");
+
+    static_assert(sizeof(Range_Header) % alignof(Task) == 0, "The Tasks stored after the header must stay aligned");
+
+    static_assert(std::is_trivially_destructible_v<Range_Header>, "Range_Header is freed without running its destructor");
 
     // ---- Slots and leaves ----
     inline void* Task_address(Range_Header& header, std::size_t task_index) noexcept
     {
-        assert(task_index < header.task_count && "Range slot index out of range");
+        assert(task_index < header.task_count && "Task index outside the range");
         return reinterpret_cast<std::byte*>(&header) + sizeof(Range_Header) + task_index * sizeof(Task);
     }
 
@@ -72,7 +74,8 @@ namespace Loom::detail
                                       std::size_t index_begin, std::size_t index_count, std::size_t leaf_count,
                                       std::size_t task_count) noexcept
     {
-        assert(leaf_count >= 1 && leaf_count <= index_count && "A range needs between 1 and count leaves");
+        assert(leaf_count >= 1 && leaf_count <= index_count
+            && "A range needs between 1 and index_count leaves");
         assert(task_count <= leaf_count && "A range has one task per leaf at most");
         void* memory = ::operator new(sizeof(Range_Header) + task_count * sizeof(Task),
                                       std::align_val_t{alignof(Range_Header)});

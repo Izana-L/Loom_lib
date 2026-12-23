@@ -50,7 +50,7 @@ namespace Loom
         Waiter_wakes,              // Waiters woken by the thread that brought pending to 0 and won the exchange. Counted before Unpark().
         Waiter_spins,
 
-        Count                      // Not a counter: the number of counters.
+        Count                      // Number of events; not an event.
     };
 
     constexpr std::size_t Event_index(Pool_Event event) noexcept
@@ -65,7 +65,7 @@ namespace Loom
 
         std::uint64_t operator[](Pool_Event event) const noexcept
         {
-            assert(Event_index(event) < pool_event_count );
+            assert(Event_index(event) < pool_event_count && "Pool_Event::Count is not an event");
             return values[Event_index(event)];
         }
     };
@@ -107,9 +107,7 @@ namespace Loom
         Thread_Pool& operator=(const Thread_Pool&) = delete;
 
         // ---- Submitting and helping ----
-        // Entry points for threads that own a slot in this pool (workers and registered threads).
-        // Schedule pushes to the caller's own deque, or runs the task inline if it is full.
-        // Try_run_one_task lets a waiting thread help with pending work instead of blocking.
+        // Low-level interface, for threads that have a slot in this pool. Task_Group and the range tasks are built on it.
         void Schedule(Task* task) noexcept;
         bool Try_run_task() noexcept;
         void Park_owner(const Group_State& group) noexcept;
@@ -128,15 +126,16 @@ namespace Loom
         {
             return std::min(index_count,static_cast<std::size_t>(leaves_per_thread) * (static_cast<std::size_t>(worker_count) + 1));
         }
+        // ---- Counters ----
         Pool_Counters Counters() const noexcept;
         static bool Counters_enabled() noexcept;
 
     private:
 
         // ---- Constants and types ----
-        // Fixed limits of the pool and the per-slot state. Each Participant (a worker or an
-        // external slot) owns a work deque and a parker. The participant array never changes
-        // size, so thieves can scan it without locking.
+        // max_workers is 64 because idle_worker_mask has one bit per worker.
+        // A Slot is the state of one thread, worker or registered.
+        // The slot array never changes size, so thieves scan it without locks
         static constexpr unsigned max_workers = 64;
         struct Slot
         {

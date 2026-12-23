@@ -32,7 +32,7 @@ namespace Loom::detail
 
     inline void Back_off(unsigned round) noexcept
     {
-        assert(round < pause_round_count && "Back_off round out of range: 1u << round would overflow the pause budget");
+        assert(round < pause_round_count && "round is past the last pause round");
         const unsigned pause_count = 1u << round;
         for (unsigned pause = 0; pause < pause_count; ++pause) Cpu_pause();
     }
