@@ -15,6 +15,7 @@ function(Loom_set_warnings target)
       /Zc:preprocessor    # preprocesador conforme
       /w14242 /w14254
       /w14826             # conversión con extensión de signo
+      /wd4324             # relleno por alignas: aquí es a propósito (líneas de caché)
       $<$<BOOL:${LOOM_WARNINGS_AS_ERRORS}>:/WX>)
   else() # GCC y Clang
     target_compile_options(${target} PRIVATE

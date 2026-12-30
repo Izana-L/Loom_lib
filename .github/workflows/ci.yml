@@ -1,0 +1,58 @@
+# Compila y prueba en los dos sistemas con cada subida. Aquí los warnings son errores.
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-debug, linux-release, linux-asan, linux-tsan]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Instalar Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      # Con más bits de ASLR, los sanitizers de GCC 13 pueden abortar al arrancar
+      # ("unexpected memory mapping").
+      - name: Ajustar ASLR para los sanitizers
+        if: endsWith(matrix.preset, 'san')
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Configurar
+        run: cmake --preset ${{ matrix.preset }} -DLOOM_WARNINGS_AS_ERRORS=ON
+
+      # Sin buildPresets, se compila dando la carpeta (el binaryDir del preset).
+      - name: Compilar
+        run: cmake --build projects/out/build/${{ matrix.preset }}
+
+      - name: Tests
+        run: ctest --preset ${{ matrix.preset }}
+
+  windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [x64-debug, x64-release]
+    steps:
+      - uses: actions/checkout@v7
+
+      # Los presets piden cl.exe, que solo está en el PATH después de vcvars64.bat.
+      # CMAKE_PROJECT_TOP_LEVEL_INCLUDES va vacío porque los presets cargan ahí
+      # SegmentHeap.cmake, que no viene en todas las versiones de Visual Studio.
+      - name: Configurar, compilar y tests
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cmake --preset ${{ matrix.preset }} -DLOOM_WARNINGS_AS_ERRORS=ON -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES= || exit /b 1
+          cmake --build projects/out/build/${{ matrix.preset }} || exit /b 1
+          ctest --preset ${{ matrix.preset }} || exit /b 1
